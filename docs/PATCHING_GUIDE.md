@@ -155,8 +155,8 @@ separated list.
 ## Step 2 — Clone this repo
 
 ```bash
-git clone https://github.com/mblakley/reolink-duo3-firmware.git
-cd reolink-duo3-firmware
+git clone https://github.com/mblakley/reolink-duo3-tweaks.git
+cd reolink-duo3-tweaks
 ```
 
 ## Step 3 — Set up your camera credentials (one-time, never committed)

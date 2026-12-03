@@ -95,7 +95,7 @@ notes. Per-stage readings are in `docs/FPS_STAGE_EVIDENCE.md`.
 ## Directory layout
 
 ```
-reolink-duo3-firmware/
+reolink-duo3-tweaks/
 ├── README.md                        # this file
 ├── camera.env.example               # copy to camera.env and fill in
 ├── _camera_env.sh                   # sourced by runtime/verify scripts
@@ -221,7 +221,7 @@ this tooling was developed against is `v3.0.0.4867_2505072124`.
 
 ```bash
 # 1. Set up credentials (one-time)
-cd reolink-duo3-firmware
+cd reolink-duo3-tweaks
 cp camera.env.example camera.env
 ${EDITOR:-nano} camera.env   # set CAMERA_IP, CAMERA_USER, CAMERA_PASS
 
