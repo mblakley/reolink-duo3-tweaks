@@ -1,8 +1,31 @@
-# Reolink Duo 3 PoE — firmware patching tooling
+# Reolink Duo 3 PoE — custom firmware tooling
 
-Tools, build scripts, and documentation for modifying the Reolink Duo 3
-PoE's stock firmware to unblock higher throughput, capture better images,
-and add a network-state-aware recording toggle for the soccer-cam pipeline.
+Build scripts, camera-side daemons, tools and notes for modifying the stock
+firmware of **your own** Reolink Duo 3 PoE: higher throughput, better images,
+recording that switches itself on away from home, and the camera side of
+seam calibration. It was built for [Soccer Cam](https://github.com/mblakley/soccer-cam),
+which detects a camera running it, but nothing here needs Soccer Cam.
+
+This is for owners modifying cameras they own. Flashing a modified firmware
+can brick the camera and voids whatever the vendor's support covers; read
+`docs/BRICK_POSTMORTEM.md` and `.claude/rules/firmware.md` before you flash.
+It is not affiliated with or endorsed by Reolink.
+
+History: this tree lived in the Soccer Cam repository as
+`reolink-firmware-patching/` until 2026-12 and was split out with its history.
+
+**Soccer Cam's camera add-on.** `vpe/stitch_apply.py`, `vpe/seam_capture.py` and
+`runtime/camsh.py` are what Soccer Cam's seam-calibration page loads to read and
+write the camera's warp mesh. Point the Soccer Cam service's
+`SOCCERCAM_CAMERA_ADDON` environment variable at a checkout of this repository
+to enable them.
+
+**The build manifest.** A build writes `/mnt/sda/soccercam/build.txt` on the SD
+card, served without a login at `/downloadfile/soccercam/build.txt`: `key=value`
+lines (`variant=`, `pak=`, `netstate=`, `rootshell=`, `roiqp=`, ...). Stock
+firmware answers 404 there. Soccer Cam reads it to tell custom firmware from
+stock, and treats a `netstate=` line as "this camera switches recording itself".
+Keep those keys stable.
 
 **We don't commit Reolink firmware binaries here.** Download stock `.pak`
 files from Reolink's portal yourself (see "Acquiring stock firmware" below).
@@ -72,7 +95,7 @@ notes. Per-stage readings are in `docs/FPS_STAGE_EVIDENCE.md`.
 ## Directory layout
 
 ```
-reolink-firmware-patching/
+reolink-duo3-firmware/
 ├── README.md                        # this file
 ├── camera.env.example               # copy to camera.env and fill in
 ├── _camera_env.sh                   # sourced by runtime/verify scripts
@@ -198,7 +221,7 @@ this tooling was developed against is `v3.0.0.4867_2505072124`.
 
 ```bash
 # 1. Set up credentials (one-time)
-cd reolink-firmware-patching
+cd reolink-duo3-firmware
 cp camera.env.example camera.env
 ${EDITOR:-nano} camera.env   # set CAMERA_IP, CAMERA_USER, CAMERA_PASS
 

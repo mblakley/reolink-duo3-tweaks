@@ -12,7 +12,7 @@ Format: ``FRW1``, u32 tensor count, then per tensor u32 ndim, u32 dims[4]
 
 ``onnx`` is not a project dependency, so run it as:
 
-    uv run --with onnx python reolink-firmware-patching/fieldroi/export_weights.py \\
+    uv run --with onnx python fieldroi/export_weights.py \\
         field_outline_v2.onnx field_outline_v2.frw
 
 Add ``--reference FRAME.ppm REF.txt`` to also run the ONNX model itself on a

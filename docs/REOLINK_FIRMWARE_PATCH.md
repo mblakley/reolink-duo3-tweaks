@@ -1,8 +1,8 @@
 # Reolink Duo 3 PoE — Firmware Patch Notes
 
 > **To build firmware today, do not start here.** Follow
-> `reolink-firmware-patching/docs/PATCHING_GUIDE.md`, which uses the one
-> recommended builder, `reolink-firmware-patching/builds/build_soccercam.sh`.
+> `docs/PATCHING_GUIDE.md`, which uses the one
+> recommended builder, `builds/build_soccercam.sh`.
 > This document is the record of how the firmware container and the broken
 > download path were worked out, and the script names in it
 > (`build_nginx_patch_v2.sh` and the like) are from that investigation. One

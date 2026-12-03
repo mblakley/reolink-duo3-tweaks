@@ -100,7 +100,7 @@ don't commit. Fetch it once (the build falls back to video-only if it's absent):
 
 ```bash
 git clone --depth 1 https://github.com/earlephilhower/ESP8266Audio.git \
-    reolink-firmware-patching/recover/helix/ESP8266Audio
+    recover/helix/ESP8266Audio
 ```
 
 ### On the camera side
@@ -155,8 +155,8 @@ separated list.
 ## Step 2 — Clone this repo
 
 ```bash
-git clone https://github.com/<your-fork>/soccer-cam.git
-cd soccer-cam/reolink-firmware-patching
+git clone https://github.com/mblakley/reolink-duo3-firmware.git
+cd reolink-duo3-firmware
 ```
 
 ## Step 3 — Set up your camera credentials (one-time, never committed)

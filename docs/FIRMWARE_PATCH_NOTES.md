@@ -802,7 +802,7 @@ reboots, so the gate re-evaluates at the field.
 
 ---
 
-## 6. Toolchain (committed under `reolink-firmware-patching/`)
+## 6. Toolchain (committed in this repository)
 
 All scripts run from WSL Ubuntu when they need Linux utilities
 (`unsquashfs`, `mksquashfs`). Set up credentials once by copying

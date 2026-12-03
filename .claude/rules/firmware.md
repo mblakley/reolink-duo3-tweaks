@@ -1,11 +1,11 @@
 ---
 paths:
-  - "reolink-firmware-patching/**"
+  - "**"
 ---
 
 # Camera firmware (Reolink Duo 3) — safety rules
 
-A bad pak can brick the only field camera (see `reolink-firmware-patching/docs/BRICK_POSTMORTEM.md`,
+A bad pak can brick the only field camera (see `docs/BRICK_POSTMORTEM.md`,
 the 4917 outage). These rules are hard gates, not advice.
 
 ## Before flashing anything
@@ -32,5 +32,5 @@ the 4917 outage). These rules are hard gates, not advice.
   analyzed), not inferred from the build. Off-camera checks are labeled as such.
 
 ## Docs
-Findings go in `reolink-firmware-patching/docs/` (dated) and decisions in `training/docs/DECISIONS.md`.
+Findings go in `docs/` (dated).
 Raw dumps and large captures go to the F: archive, not the repo.

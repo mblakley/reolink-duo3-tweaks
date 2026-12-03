@@ -43,12 +43,12 @@ trap 'rm -rf "$WORK"' EXIT
 echo "==> extracting rootfs from $(basename "$PAK")"
 # PYTHONPATH from $ROOT, not from sys.argv[0]: the script body arrives on stdin,
 # so argv[0] is "-" and the old dirname() trick silently resolved to the caller's
-# cwd. It happened to work when run by hand from reolink-firmware-patching/ and
+# cwd. It happened to work when run by hand from the repository root and
 # failed with ModuleNotFoundError the first time a builder invoked it by absolute
 # path from a temp dir -- i.e. exactly when this gate started mattering.
 PYTHONPATH="$ROOT" python3 - "$PAK" "$WORK/rootfs.bin" <<'PY'
 import sys
-from pak import pak  # reolink-firmware-patching/pak/pak.py
+from pak import pak  # pak/pak.py
 data = open(sys.argv[1], "rb").read()
 for s in pak.parse(data):
     if s["name"] == "rootfs" and s["size"]:

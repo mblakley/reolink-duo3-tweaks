@@ -48,11 +48,11 @@ The model is not in the repo. It is `field_outline_v2.onnx` (F:
 ```bash
 # 1. weights, a reference from the real model, and the frame as ref.jpg
 #    (any machine with the project env)
-uv run --with onnx python reolink-firmware-patching/fieldroi/export_weights.py \
+uv run --with onnx python fieldroi/export_weights.py \
     field_outline_v2.onnx field_outline_v2.frw --reference frame.ppm ref.txt
 
 # 2. build, compare, check refusals (WSL / Linux; the qemu step takes minutes)
-bash reolink-firmware-patching/verify/test_fieldroi.sh \
+bash verify/test_fieldroi.sh \
     field_outline_v2.frw frame.ppm ref.txt ref.jpg
 
 # 3. use: a camera snapshot in, a roi.conf out

@@ -734,9 +734,9 @@ does something". A real effect appears in B-vs-A and is **absent** in C-vs-A.
 
 ```bash
 # fetch via the /downloadfile/ unlock, then:
-uv run python reolink-firmware-patching/verify/roi_qp_heatmap.py \
+uv run python verify/roi_qp_heatmap.py \
     A_off.mp4 B_on.mp4 --out roi_B_vs_A.png --frames 120 --expect 0,760,7680,900
-uv run python reolink-firmware-patching/verify/roi_qp_heatmap.py \
+uv run python verify/roi_qp_heatmap.py \
     A_off.mp4 C_zero.mp4 --out roi_C_vs_A.png --frames 120
 ```
 

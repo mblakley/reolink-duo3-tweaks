@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-VPE = Path(__file__).resolve().parents[1] / "reolink-firmware-patching" / "vpe"
+VPE = Path(__file__).resolve().parents[1] / "vpe"
 if str(VPE) not in sys.path:
     sys.path.insert(0, str(VPE))
 

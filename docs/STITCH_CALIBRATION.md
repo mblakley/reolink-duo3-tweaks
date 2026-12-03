@@ -23,12 +23,12 @@ arithmetically from an [M]/[R] fact, **[I]** inferred with reasoning given.
 
 ## Why this document lives here
 
-`reolink-firmware-patching/docs/`, not `training/docs/`.
+`docs/` here, not in Soccer Cam's `training/docs/`.
 
 - The bulk of the design is camera-side: the VPE mesh, the `/dev/nvt_vpe` ioctl, procfs geometry,
   the `/mnt/para` config partition, boot hooks in `/etc/init.d`, and shell transport. All of that is
   firmware-patching territory, and it sits next to the tooling it depends on
-  (`reolink-firmware-patching/vpe/lut2d.py`, `lut2d_ioctl.c`, on branch `firmware/lut-get-fix`).
+  (`vpe/lut2d.py`, `lut2d_ioctl.c`, on branch `firmware/lut-get-fix`).
 - `training/docs/` is scoped by `CLAUDE.md` to training-pipeline state — `STATUS` / `DECISIONS` /
   `EXPERIMENTS` / `GAMES` / `ROADMAP`. `NONUNIFORM_WARP_DESIGN.md` earned its place there because it
   is an *impact assessment on the detection pipeline*. This is a camera calibration procedure; its
