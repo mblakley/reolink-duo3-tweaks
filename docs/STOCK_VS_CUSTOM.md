@@ -46,6 +46,62 @@ game, it says so.
 | Vendor support and updates | yes | no. You flash a file the vendor did not make; going back means flashing the stock file again |
 | Risk when flashing | the vendor's | the boot chain is left byte-identical to stock and the build refuses to finish otherwise. One build that broke the camera's main application took it off the network for a time (`docs/BRICK_POSTMORTEM.md`); nothing in the recommended builder patches that application's code |
 
+## What a stock camera needs by hand
+
+Soccer Cam's setup configures a stock camera through its own API right after the
+camera is picked (Soccer Cam `video_grouper/cameras/reolink_setup.py`): encoder
+(highest listed bitrate and frame rate, 2 s keyframe interval, High profile),
+recording (Enable Record, the timed schedule on for all 168 hours, overwrite the
+oldest when full), clock (NTP, time zone, daylight saving), an outdoor picture
+profile, and optionally a fixed address. That leaves these for the owner on
+stock firmware:
+
+| On stock firmware, by hand | On custom firmware |
+|---|---|
+| Recording at home: the always-on schedule records whenever the camera has power, home included. Pause it at home (the Soccer Cam tray's *Pause Recording* on Windows, or Enable Record off in the Reolink app) and switch it back on before every game, or let it record and be overwritten | Automatic: off on the home network, on anywhere else, overwrite on (`runtime/netstate/S99_NetState_v3.template`) |
+| If setup's camera settings were skipped: Enable Record and the all-hours schedule, in the Reolink app or the camera's web page | Automatic, as above. The encoder, clock and picture are not set by the firmware on either build; Soccer Cam's setup sets them, or the owner does |
+| Nothing to set, and nothing that helps: at a power cut stock loses the recording since it started (the file is made playable only when recording stops); when the card fills it loses the last segment being written (the 500 MiB reserve is smaller than one segment). Overwrite keeps it recording either way | Automatic: 60 s rollover, the cut clip rebuilt at boot, a 20 GiB reserve |
+
+On both firmwares the owner still sets the admin password (Reolink app, first
+start) and puts in and formats the microSD card.
+
+## Where each difference lives
+
+The files that make each row above, and the last commit that changed the first
+file or folder listed in the row, in this repository (the history before 2026-12 is in Soccer Cam's, under
+`reolink-firmware-patching/`).
+
+| Difference | Files | Commit |
+|---|---|---|
+| HTTP download unlock (`/downloadfile/`, no login) | `builds/build_http_unlock.sh` (step 3 of `builds/build_soccercam.sh`) | `615ddc7` |
+| 20480 kbps selectable | `builds/build_bitrate_cap.sh` | `615ddc7` |
+| 35 Mbps while recording, `soccercam/bitrate.conf` | `runtime/bitrate/S39_Bitrate`, `builds/build_roi_qp.sh` | `a1ad9ba` |
+| Records away from home, not at home; home stub cleanup; 60 s rollover | `runtime/netstate/S99_NetState_v3.template` | `a1ad9ba` |
+| 20 GiB free-space reserve | `builds/build_soccercam.sh` step 4 (`libStorageFileManager.so`) | `a1ad9ba` |
+| Power-cut clip rebuilt at boot | `recover/recover_mp4.c`, `runtime/recover/S35_RecRecover` | `b02a44c` |
+| Seam calibration re-applied at boot | `runtime/stitchcal/S98_StitchCal`, `vpe/lut2d_ioctl.c` | `08f51a9` |
+| Picture regions and field bands (off by default) | `runtime/roiqp/`, `fieldroi/` | `615ddc7` |
+| Build manifest `soccercam/build.txt` | `builds/build_soccercam.sh` | `a1ad9ba` |
+| Root shell on tcp/2323 (opt-in only) | `runtime/rootshell/S36_RootShell`, `SOCCERCAM_ROOTSHELL` | `615ddc7` |
+
+## Security notes
+
+Plainly, for anyone deciding whether to flash:
+
+- **Files on the SD card are served with no login.** Anyone who can reach the
+  camera on its network can download a recording, log or the build manifest at
+  `http://<camera>/downloadfile/<path>` if they know or guess the path. There
+  is no directory listing; recording paths follow the date and time.
+- **The admin login is set in the image.** The pak holds the camera's admin
+  name and password in plain text, because the recording daemon logs in to the
+  camera's own API. Never share a pak you built.
+- **The root shell on port 2323 is opt-in.** A default build has none
+  (`SOCCERCAM_ROOTSHELL=none`). `recovery` listens only on the camera's
+  fallback address; `lan` opens a shell with no login on every interface, for
+  development on a network you control. `build.txt` says which (`rootshell=`).
+- **Keep the camera on a private network**: your home network, and at the field
+  a travel router with a real Wi-Fi password. Never forward a port to it.
+
 ## Not yet shown on a real game
 
 - **The field bands.** Their effect is measured on a stand-in encoder on one

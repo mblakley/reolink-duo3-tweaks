@@ -378,6 +378,14 @@ curl -s "http://<CAMERA_IP>/downloadfile/netstate/log"
 #   [<time>]   recording DISABLED (home, master enable=0)
 ```
 
+## Step 6b — Let Soccer Cam see the new firmware
+
+If you use Soccer Cam, open its setup and run the camera step again (or its
+*Camera settings* screen). It reads `soccercam/build.txt`, sees custom firmware,
+and from then on leaves the recording schedule to the camera: not recording at
+home is expected. It still sets the encoder (not while the camera records),
+clock and picture.
+
 ## Step 7 — Set encoder for daily-driver consistency
 
 Once the patches are applied, set the encoder to the verified-consistent
@@ -406,11 +414,21 @@ reboots. Revert with `bash runtime/set_exposure.sh auto`.
 
 ## Recovery
 
-If you ever need to roll back to stock:
+If you ever need to roll back to stock (no rebuild needed; keep the stock pak you
+started from):
 
 1. Web UI → Maintenance → Local Upgrade → select the original stock
    `IPC_NT15NA416MP.4867_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK.pak`.
 2. Wait for reboot. The camera reverts cleanly.
+3. In Soccer Cam, run the camera step of setup again. It now sees stock
+   firmware and sets the always-on recording schedule, which the custom build
+   had been switching for you. `http://<camera>/downloadfile/soccercam/build.txt`
+   answers 404 on stock (its `/downloadfile/` location is internal-only, so
+   the file left on the card is not served). Then check a new recording is
+   saved.
+
+Files the custom build left on the SD card (`netstate/`, `soccercam/`,
+`recover/`) are read only by scripts the custom build installs, so stock firmware leaves them alone. Removing them is optional; formatting the card does it, and also erases every recording on it, so download what you want to keep first.
 
 The patched builds modify only the `app` and (for netstate/soccer-cam)
 `rootfs` squashfs sections. The bootloader, kernel, and boot chain are
