@@ -1,15 +1,19 @@
-# Reolink Duo 3 PoE — custom firmware tooling
+# Reolink Duo 3 PoE — Firmware Tweaks & Research (`reolink-duo3-tweaks`)
+
+> [!CAUTION]
+> **Read Before Using — Independent Research, Hardware Risk & Network Security Warning**
+>
+> - **Not affiliated with Reolink:** This is an independent, unofficial research project. It is **not** affiliated with, sponsored by, or endorsed by Reolink. All trademarks belong to their respective owners.
+> - **Owner-only personal use:** These notes and tools are intended strictly for owners modifying hardware they personally own. You are solely responsible for ensuring your use complies with applicable local laws and terms.
+> - **No proprietary firmware distributed:** This repository contains **only** research notes, open-source scripts, and tooling (licensed under GNU GPLv3). **No Reolink firmware binaries (stock or modified `.pak` files) are hosted or distributed here.** You must obtain stock firmware yourself, and you should **never redistribute** patched `.pak` files (builds also embed your camera's admin password in plain text).
+> - **Brick & warranty risk ("AS IS"):** Flashing modified firmware can permanently brick your camera, corrupt recordings, and void Reolink's warranty and support. Everything here is provided **"AS IS"**, without warranty of any kind — you assume all risk. Read [`docs/BRICK_POSTMORTEM.md`](docs/BRICK_POSTMORTEM.md) and `.claude/rules/firmware.md` before flashing anything.
+> - **Reduced network security — private LAN / offline field use ONLY:** The HTTP download tweak serves `/downloadfile/` (microSD recordings and logs) **without authentication** to anyone on the camera's network, and opt-in `SOCCERCAM_ROOTSHELL` builds enable a root shell. **Never expose a modified camera to the public internet or any untrusted/shared network.** Use only on a private, firewalled home LAN or an offline/portable field setup.
 
 Build scripts, camera-side daemons, tools and notes for modifying the stock
 firmware of **your own** Reolink Duo 3 PoE: higher throughput, better images,
 recording that switches itself on away from home, and the camera side of
 seam calibration. It was built for [Soccer Cam](https://github.com/mblakley/soccer-cam),
 which detects a camera running it, but nothing here needs Soccer Cam.
-
-This is for owners modifying cameras they own. Flashing a modified firmware
-can brick the camera and voids whatever the vendor's support covers; read
-`docs/BRICK_POSTMORTEM.md` and `.claude/rules/firmware.md` before you flash.
-It is not affiliated with or endorsed by Reolink.
 
 History: this tree lived in the Soccer Cam repository as
 `reolink-firmware-patching/` until 2026-12 and was split out with its history.
