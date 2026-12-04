@@ -1,5 +1,8 @@
 # Step-by-step: patching a Reolink Duo 3 PoE
 
+> [!CAUTION]
+> **Proceed at your own risk.** Flashing modified firmware can brick your camera and voids vendor warranty/support. This project is unaffiliated with Reolink and distributes **no** Reolink firmware binaries — never share your generated `.pak` files (they contain your camera credentials in plain text). Patched firmware weakens network security (unauthenticated `/downloadfile/` access on the camera's LAN): **never** expose a patched camera to the public internet or untrusted networks. See the full disclaimer in [`README.md`](../README.md) and read [`docs/BRICK_POSTMORTEM.md`](BRICK_POSTMORTEM.md) first.
+
 This guide takes you from a brand-new (or stock) Reolink Duo 3 PoE to a
 flashed camera running the soccer-cam patches. It is intentionally
 verbose; each step is a single concrete action with a verification cue.
