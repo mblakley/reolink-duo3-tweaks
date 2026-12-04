@@ -60,15 +60,15 @@ stock firmware:
 |---|---|
 | Recording at home: the always-on schedule records whenever the camera has power, home included. Pause it at home (the Soccer Cam tray's *Pause Recording* on Windows, or Enable Record off in the Reolink app) and switch it back on before every game, or let it record and be overwritten | Automatic: off on the home network, on anywhere else, overwrite on (`runtime/netstate/S99_NetState_v3.template`) |
 | If setup's camera settings were skipped: Enable Record and the all-hours schedule, in the Reolink app or the camera's web page | Automatic, as above. The encoder, clock and picture are not set by the firmware on either build; Soccer Cam's setup sets them, or the owner does |
-| Nothing to set for a power cut or a full card, and nothing that helps: stock loses the recording | Automatic (rollover, recovery, 20 GiB reserve) |
+| Nothing to set, and nothing that helps: at a power cut stock loses the recording since it started (the file is made playable only when recording stops); when the card fills it loses the last segment being written (the 500 MiB reserve is smaller than one segment). Overwrite keeps it recording either way | Automatic: 60 s rollover, the cut clip rebuilt at boot, a 20 GiB reserve |
 
 On both firmwares the owner still sets the admin password (Reolink app, first
 start) and puts in and formats the microSD card.
 
 ## Where each difference lives
 
-The files that make each row above, and the last commit that changed them in
-this repository (the history before 2026-12 is in Soccer Cam's, under
+The files that make each row above, and the last commit that changed the first
+file or folder listed in the row, in this repository (the history before 2026-12 is in Soccer Cam's, under
 `reolink-firmware-patching/`).
 
 | Difference | Files | Commit |

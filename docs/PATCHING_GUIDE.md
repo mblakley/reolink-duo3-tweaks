@@ -423,10 +423,12 @@ started from):
 3. In Soccer Cam, run the camera step of setup again. It now sees stock
    firmware and sets the always-on recording schedule, which the custom build
    had been switching for you. `http://<camera>/downloadfile/soccercam/build.txt`
-   answers 404 on stock.
+   answers 404 on stock (its `/downloadfile/` location is internal-only, so
+   the file left on the card is not served). Then check a new recording is
+   saved.
 
 Files the custom build left on the SD card (`netstate/`, `soccercam/`,
-`recover/`) are read only by scripts the custom build installs, so stock firmware leaves them alone; formatting the card removes them.
+`recover/`) are read only by scripts the custom build installs, so stock firmware leaves them alone. Removing them is optional; formatting the card does it, and also erases every recording on it, so download what you want to keep first.
 
 The patched builds modify only the `app` and (for netstate/soccer-cam)
 `rootfs` squashfs sections. The bootloader, kernel, and boot chain are
