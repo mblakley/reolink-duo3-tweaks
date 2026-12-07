@@ -44,9 +44,25 @@ MOUNTS=${RECOVER_MOUNTS:-/proc/mounts}
 PRE_LOG=${RECOVER_PRE_LOG:-/mnt/tmp/recover_pre.log}   # tmpfs: lines from before the card is writable
 PHASE2_DELAY=${RECOVER_PHASE2_DELAY:-30}
 PIDF=/tmp/recover_mp4.pid
+OUT=/tmp/recover_mp4.out
+ERR=/tmp/recover_mp4.err
 
 now(){ date '+%F %T'; }
 pre_log(){ echo "[$(now)] $*" >>"$PRE_LOG" 2>/dev/null; }
+
+# The boot watchdog must be able to stop probes and reference scans as well as writes.
+run_tool(){
+    "$TOOL" "$@" &
+    TOOL_PID=$!
+    if ! printf '%s\n' "$TOOL_PID" >"$PIDF"; then
+        kill "$TOOL_PID" 2>/dev/null
+        wait "$TOOL_PID" 2>/dev/null
+        return 1
+    fi
+    wait "$TOOL_PID"; TOOL_RC=$?
+    rm -f "$PIDF"
+    return "$TOOL_RC"
+}
 
 # repair <card root>: recover every RecM*.mp4 without an index in the two newest date folders.
 repair(){
@@ -63,7 +79,8 @@ repair(){
 
     # measurement: probe the two newest main files, whether or not they have an index
     for f in $(ls -t "$NEWEST"RecM*.mp4 2>/dev/null | head -2); do
-        "$TOOL" --probe "$f" "$f" 2>&1 | grep '^PROBE' | while read -r l; do log "  $(basename "$f"): $l"; done
+        run_tool --probe "$f" "$f" >"$OUT" 2>&1
+        grep '^PROBE' "$OUT" | while read -r l; do log "  $(basename "$f"): $l"; done
     done
 
     # a reference good file (has a moov: the tool exits 2), newest folder first
@@ -71,7 +88,7 @@ repair(){
     for dd in $(echo "$DIRS" | sort -r); do
         for f in "$dd"RecM*.mp4; do
             [ -f "$f" ] || continue
-            "$TOOL" "$f" "$f" >/dev/null 2>&1
+            run_tool "$f" "$f" >/dev/null 2>&1
             [ $? -eq 2 ] && { REF="$f"; break 2; }
         done
     done
@@ -82,13 +99,11 @@ repair(){
     for dd in $DIRS; do
         for f in "$dd"RecM*.mp4; do
             [ -f "$f" ] || continue
-            ERR=/tmp/recover_mp4.err
-            "$TOOL" "$f" "$REF" >/tmp/recover_mp4.out 2>"$ERR" &
-            echo $! >"$PIDF"; wait $!; rc=$?; rm -f "$PIDF"
+            run_tool "$f" "$REF" >"$OUT" 2>"$ERR"; rc=$?
             if [ $rc -eq 2 ]; then SKIP=$((SKIP+1)); continue; fi
             while read -r l; do log "  $l"; done <"$ERR"
             if [ $rc -eq 0 ]; then
-                dur=$(sed -n 's/.*RECOVERED_DURATION_SEC=\([0-9][0-9]*\).*/\1/p' /tmp/recover_mp4.out)
+                dur=$(sed -n 's/.*RECOVERED_DURATION_SEC=\([0-9][0-9]*\).*/\1/p' "$OUT")
                 log "RECOVERED $f (dur=${dur}s)"
                 # name's end time = start + recovered duration
                 if [ -n "$dur" ]; then
@@ -131,17 +146,26 @@ pre(){
         W=$!; t=0
         while kill -0 $W 2>/dev/null && [ $t -lt "$REPAIR_LIMIT" ]; do sleep 1; t=$((t+1)); done
         if kill -0 $W 2>/dev/null; then
+            # Freeze the worker before reading its active PID. It must not start another file.
+            kill -STOP $W 2>/dev/null
             [ -f "$PIDF" ] && kill -9 "$(cat "$PIDF")" 2>/dev/null
             kill -9 $W 2>/dev/null
             pre_log "pre: repair passed ${REPAIR_LIMIT}s; stopped (a file stopped mid-repair is left without a moov, as it was)"
         fi
         wait $W 2>/dev/null
+        rm -f "$PIDF"
         pre_log "pre: repair took $(( $(date +%s) - T0 ))s"
     fi
     sync
     if ! umount "$PRE_MNT" 2>>"$PRE_LOG"; then
         sleep 1
-        umount "$PRE_MNT" 2>>"$PRE_LOG" || { umount -l "$PRE_MNT" 2>>"$PRE_LOG"; pre_log "pre: lazy umount"; }
+        if ! umount "$PRE_MNT" 2>>"$PRE_LOG"; then
+            if ! umount -l "$PRE_MNT" 2>>"$PRE_LOG"; then
+                pre_log "pre: could not release card"
+                return
+            fi
+            pre_log "pre: lazy umount"
+        fi
     fi
     pre_log "pre: card released"
 }

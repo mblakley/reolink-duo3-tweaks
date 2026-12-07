@@ -68,19 +68,45 @@ static uint16_t rd16_r(uint8_t*b,long p){return (b[p]<<8)|b[p+1];}
 
 /* HEVC NAL helpers (functions, not macros, to avoid name-collision bugs) */
 static long g_md1; static long g_resync_stop=-1;
+static int nal_header(long p){
+    if(p+6>g_md1) return -1;
+    uint8_t h=D[p+4];
+    uint8_t h2=D[p+5];
+    /* Raw AAC can resemble length-prefixed HEVC. The Duo 3's recording has one
+     * base layer: reject forbidden_zero_bit, nonzero layer ID and zero
+     * nuh_temporal_id_plus1 (the low three bits of the second byte). */
+    if((h&0x81) || (h2&0xf8) || !(h2&7)) return -1;
+    int t=(h>>1)&0x3f;
+    return t<=40 ? t : -1;
+}
 static int valid_nal(long p, long *len){          /* returns NAL type, or -1 */
-    if(p+5>g_md1) return -1;
+    int t=nal_header(p);
+    if(t<0) return -1;
     long l=rd32(p);
     if(l<8||l>4000000||p+4+l>g_md1) return -1;
-    uint8_t h=D[p+4];
-    if(h&0x80) return -1;                          /* forbidden_zero_bit */
-    int t=(h>>1)&0x3f;
-    if(t>40) return -1;
     *len=l; return t;
 }
-static int chain(long q,int need){                /* are there >=need chained valid NALs? */
+static int starts_au(long p, int t){
+    /* A continuation slice cannot start a new picture. Parameter sets, AUDs
+     * and prefix SEI go before a picture and can start its access unit. */
+    if(t<0) return 0;
+    if(t<=31) return (D[p+6]&0x80)!=0;
+    return t==32 || t==33 || t==34 || t==35 || t==39;
+}
+static int truncated_continuation(long p){
+    if(p+7>g_md1) return 0;
+    int t=nal_header(p);
+    if(t<0 || t>31 || starts_au(p,t)) return 0;
+    long l=rd32(p);
+    return l>=8 && l<=4000000 && p+4+l>g_md1;
+}
+static int chain(long q,int need){                /* valid access-unit start and >=need chained NALs */
     long l;
-    for(int i=0;i<need;i++){ int t=valid_nal(q,&l); if(t<0) return 0; q+=4+l; }
+    for(int i=0;i<need;i++){
+        int t=valid_nal(q,&l);
+        if(t<0 || (i==0 && !starts_au(q,t))) return 0;
+        q+=4+l;
+    }
     return 1;
 }
 
@@ -196,16 +222,17 @@ int main(int argc,char**argv){
     long p=md0;
     while(p+8<=md1){
         long ln; int t=valid_nal(p,&ln);
-        if(t>=0 && chain(p,1)){
+        if(starts_au(p,t)){
             long au_off=p; uint32_t au_sz=ln+4; uint8_t is_key=(t>=16&&t<=23)?1:0; p+=4+ln;
             while(p+8<=md1){
                 long ln2; int t2=valid_nal(p,&ln2);
                 if(t2<0) break;
-                int fs2=(t2<=31)?((D[p+6]>>7)&1):0;
-                int starter=(t2==32||t2==33||t2==34||t2==35||t2==39)||(t2<=31&&fs2==1);
-                if(starter) break;
+                if(starts_au(p,t2)) break;
                 au_sz+=ln2+4; if(t2>=16&&t2<=23) is_key=1; p+=4+ln2;
             }
+            /* A power cut may leave the first slice intact and truncate the
+             * next slice of the same picture. Do not index that partial frame. */
+            if(truncated_continuation(p)) break;
             if(cur_coff<0){ cur_coff=au_off; cur_cn=0; }
             if(N<MAXSAMP){ s_off[N]=au_off; s_sz[N]=au_sz; s_key[N]=is_key; N++; cur_cn++; }
             if(!chain(p,2)){ if(NC<MAXSAMP){ c_off[NC]=cur_coff; c_n[NC]=cur_cn; NC++; } cur_coff=-1; }
