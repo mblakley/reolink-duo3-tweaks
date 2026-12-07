@@ -9,7 +9,7 @@ stock `recorder`). The S99_NetState v3 forced rollover, which turned recording o
 60 s, is **off by default** and stays only as a fallback that needs no reflash.
 
 Everything in §1–§4 was read from the stock firmware, the camera's own HTTP-readable logs, and
-recordings already on the PC or the archive. Build 4933 was flashed on 2026-12-07 00:51 UTC (§5);
+recordings already on the PC or the archive. Build 4933 was flashed on 2026-12-06 19:51 EST (§5);
 the recording checks in §6 are still to run.
 
 ## 1. The premise behind the rollover was wrong
@@ -47,7 +47,7 @@ At the field, recording ends by unplugging the camera. The file open at that mom
 |---|---|---|
 | 2026-12-06 (4932, rollover on) | `184047_184144`, 57 s | **survived**, playable |
 | 2026-12-03 #2 (4931/4932, rollover on) | `092811_092858`, 47 s | **survived** |
-| 2026-12-03 #1 | after `091139_091242` (last roll 14:12:43 UTC) | no file reached the PC: lost or skipped by the downloader, not determined |
+| 2026-12-03 #1 | after `091139_091242` (last roll 09:12:43 EST, 14:12:43 UTC in the netstate log) | no file reached the PC: lost or skipped by the downloader, not determined |
 | 2026-08-22 #1 (4920/4921) | the session's only file, 127 s | **survived** |
 | 2026-08-22 #2 | the session's only file, ~168 s | **lost entirely** (cause unknown; `df` showed the space never used) |
 
@@ -133,7 +133,7 @@ finished pak, independently of the builder: the manifest lines above, `ROLLOVER_
 and the `recorder` differs from stock in 3 bytes (`0xea79`, `0xea88`, `0xea89`), decoding as
 `mov w2, #0x3c` and `mov w0, #0x3c`.
 
-**Flashed 2026-12-07 00:51 UTC (2026-12-06 ~19:51 local)** with `flash/flash_pak.py` after a camera reboot (upgrade code 0; down at 8 s, back up at 88 s). The first attempt failed at UpgradePrepare with -6 "please login first" on every retry, although the same fresh token answered GetDevInfo and 4 admin sessions coexisted; the cause is unknown (the -6 comes from `cgiserver.cgi`'s per-session dispatch, not token expiry), and the reboot cleared it.
+**Flashed 2026-12-06 19:51 EST (00:51 UTC in the netstate log)** with `flash/flash_pak.py` after a camera reboot (upgrade code 0; down at 8 s, back up at 88 s). The first attempt failed at UpgradePrepare with -6 "please login first" on every retry, although the same fresh token answered GetDevInfo and 4 admin sessions coexisted; the cause is unknown (the -6 comes from `cgiserver.cgi`'s per-session dispatch, not token expiry), and the reboot cleared it.
 
 After the flash, read over HTTP: `build.txt` names 4933 with `rec_split_secs=60` and
 `rollover_secs=0`; the netstate log shows `state -> home: recording DISABLED` and a stub clean that
@@ -148,7 +148,7 @@ Before trusting it at a game:
 1. **Identity.** `/downloadfile/soccercam/build.txt` names 4933 and reads `rec_split_secs=60`,
    `rollover_secs=0`, and the card has no `netstate/rollover_secs` file. (The daemon's start banner
    with `rollover_default=` never reaches the SD-card log, on any build, so it cannot be checked
-   there.) **Passed 2026-12-07.**
+   there.) **Passed 2026-12-06.**
 2. **Away recording at 35 Mbps, ≥ 10 minutes, busy scene.** At home this needs the override flag (an
    operator action, bounded; remove it after and confirm the daemon resumed) or a field session.
    Check `bitrate.log` shows 35 Mbps set.
@@ -166,6 +166,11 @@ Before trusting it at a game:
 
 If anything fails: drop `rollover_secs` = `60` onto the card (forced rollover, no reflash) and
 reflash 4932 when convenient.
+
+Times in this note are Eastern (EST, UTC-5). The camera's shell and its netstate and bitrate logs run
+in UTC; where a time comes from those logs, the UTC value is given in brackets. Recording file names
+and the burned-in clock are the camera's local time, which has been Eastern since 2026-11-29 (read
+back with `GetTime` on 2026-12-06: UTC-5, daylight saving on, NTP on).
 
 ## Not verified
 
