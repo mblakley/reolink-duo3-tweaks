@@ -9,8 +9,8 @@ stock `recorder`). The S99_NetState v3 forced rollover, which turned recording o
 60 s, is **off by default** and stays only as a fallback that needs no reflash.
 
 Everything in §1–§4 was read from the stock firmware, the camera's own HTTP-readable logs, and
-recordings already on the PC or the archive. Build 4933 was flashed on 2026-12-06 19:51 EST (§5);
-the recording checks in §6 are still to run.
+recordings already on the PC or the archive. Build 4933 was flashed on 2026-12-06 19:51 EST (§5)
+and tested on the camera the same evening (§6).
 
 ## 1. The premise behind the rollover was wrong
 
@@ -167,6 +167,52 @@ Before trusting it at a game:
 If anything fails: drop `rollover_secs` = `60` onto the card (forced rollover, no reflash) and
 reflash 4932 when convenient.
 
+### Results, 2026-12-06 field-kit session on 4933
+
+The camera ran on the field kit (camera, PoE, travel router) at home: away, no override. Recording
+started 20:52:39 (`state -> away: recording ENABLED`, 01:52:39 UTC in the netstate log). Mark pulled
+the power at a random moment shortly after 21:20:16 and reconnected the camera to the home network.
+It booted at home at 21:21:41 (02:21:41 UTC). The soccer-cam service downloaded the 27 main-stream
+files (`2026.12.06-20.52.37`, all `downloaded`, none partial). Every check below used the raw
+`RecM09_*.mp4` files, read-only.
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | Identity | **Pass** | Above. |
+| 2 | Away ≥ 10 min at 35 Mbps | **Pass** | 27 min away. `bitrate.log` 20:52:50: "recording at 35 Mbps … read back 70000000 bits per 40-frame interval". On this indoor scene the files averaged 7–13 Mbps (51–100 MB a minute); 35 Mbps is a ceiling, not a rate. |
+| 3 | No forced rolls | **Pass** | No `roll #` line anywhere in the session. |
+| 4 | Length, names | **Pass** | All 27 files: 1200 frames each, 59.96–60.31 s. Each name starts at or 1 s after the previous name's end; none starts before it. |
+| 5 | Seamless | **Pass** | Zero video packets shared across all 26 boundaries (per-packet md5, last/first 400 packets). Durations sum to 1621.94 s; the names span 20:52:37–21:19:40 = 1623 s (−1.06 s, the names' whole-second rounding). Burned-in clock: at all 26 boundaries A's last frame and B's first frame show the same second, and A's frames in that second plus B's add up to exactly 20 (one second at 20 fps), so no frame is missing. |
+| 6 | Each file stands alone | **Pass** | Every file starts on a keyframe; a full decode of all 27 gives zero errors. |
+| 7 | Power cut | **Main stream: the open file was lost (~36 s). Accepted.** Sub stream: kept. | See below. |
+| 8 | Card housekeeping | **Not tested** | Needs a session long enough to fill the card. |
+
+**The five "1 s gaps" in the names are rounding, not gaps.** 205436→205437, 205637→205638,
+210337→210338, 210638→210639 and 211439→211440. Each file is 1200 frames, and the point where a file
+starts within its second moves about 2 frames later each minute, so every ~10 files the start crosses
+into the next second and the name advances by one. The clock measurement in row 5 covers these five
+boundaries too.
+
+**One file carries different flags** (`211640_211740`: `9D28DB80` instead of `9D28C380`). Decoded with
+the reolink_aio file-name table (third party, not checked against this firmware), both mark
+schedule, motion and person detection; this one also marks vehicle and animal detection. It is
+event metadata. The file is like the others: 1200 frames, seamless, no decode errors.
+
+**Power cut (row 7).** The last complete main file is `211840_211940`. The main file open from
+21:19:40 is not on the card: the camera's Search lists none, and the home-boot cleanup counted
+218 files = 161 before + 55 from the session (27 main, 28 sub) + 2 boot stubs. The sub stream's open
+file survived as `RecS09_20261206_211940_212016` (36.06 s, 720 frames, complete index), which dates
+the cut to just after 21:20:16. So about 36 s of main stream was lost. The camera's own storage
+library (stock `libStorageFileManager.so`, boot scan `Scan_recovery` → `Mp4rec_rename_file`) opens
+each file at mount and deletes one it cannot read (`Sfmod_remove_file`, 0x3f07c–0x3f088), before our
+`S35_RecRecover` can see it: `S35` listed 107 main files at that boot, 80 before the session + 27.
+Why this file failed the check, when the sub file and 4932's cut main files passed, is not
+established.
+
+**Decision (Mark, 2026-12-06), on losing the open main file at a power cut:** "Yes, that's an
+improvement - I'm ok losing a minute." With 60 s files the loss is at most about a minute; this is
+accepted behaviour.
+
 Times in this note are Eastern (EST, UTC-5). The camera's shell and its netstate and bitrate logs run
 in UTC; where a time comes from those logs, the UTC value is given in brackets. Recording file names
 and the burned-in clock are the camera's local time, which has been Eastern since 2026-11-29 (read
@@ -174,7 +220,8 @@ back with `GetTime` on 2026-12-06: UTC-5, daylight saving on, NTP on).
 
 ## Not verified
 
-- The patched recorder on the camera: everything in §6.
+- §6 item 8 (card housekeeping) on the camera.
+- Why the stock boot scan rejected the cut main file.
 - What sets the 120 s flag, and what `support_tiny_recpack` does.
 - How much tail a real unplug loses, and why 2026-08-22 session 2 was lost whole.
 - Whether 2026-12-03 session 1's last open file was lost or only not downloaded.
