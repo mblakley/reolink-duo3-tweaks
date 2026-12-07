@@ -17,10 +17,24 @@
  * Video frames are spaced at a fixed FPS (the camera's configured 20 fps) — exact
  * per-frame timing lives only in the lost moov, so constant-rate is the correct recovery.
  *
- * Usage: recover_mp4 <orphan.mp4> <reference_good.mp4>   (edits orphan in place)
+ * Usage: recover_mp4 [--probe] <orphan.mp4> <reference_good.mp4>   (edits orphan in place)
+ *   --probe: measure only (how far the frame data reaches), change nothing.
  * Builds for the camera with: aarch64-linux-gnu-gcc -O2 -static (link libhelixaac.a).
  *
- * Exit: 0 = recovered, 2 = nothing to do (already has moov / no video), 1 = error.
+ * Where the moov goes (2026-12-06). The camera's own files keep the moov in the hole at the
+ * front (ftyp, moov, skip, mdat), and the camera's boot scan deletes a file it cannot read.
+ * So when the orphan still has that front hole (ftyp + skip/free + mdat) and the moov fits,
+ * the moov is written INTO the hole and the rest of the hole stays a skip box: the repaired
+ * file has the same layout as one the camera closed itself. Otherwise it is appended.
+ * The file's modification time is restored afterwards, so S99_NetState's home clean-up
+ * (which deletes files modified during the current boot) does not take it for a boot stub.
+ *
+ * Every run prints one PROBE line to stderr: file size, mdat offset and declared size, the
+ * end of the last frame the walk accepted, the last frame's offset, frame and keyframe
+ * counts. That is the measurement of how much of a cut file reached the card.
+ *
+ * Exit: 0 = recovered, 2 = nothing to do (already has moov / no video), 1 = error,
+ *       3 = unrecoverable, 4 = probe done.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +43,7 @@
 #include <unistd.h>   /* ftruncate */
 #include <sys/mman.h> /* mmap -- the camera has ~240 MB RAM (no swap) vs ~790 MB segments */
 #include <fcntl.h>    /* open */
+#include <sys/stat.h> /* stat, futimens: keep the file's mtime */
 #ifndef NO_AUDIO
 #include "aacdec.h"
 #endif
@@ -39,6 +54,11 @@
 #define AAC_SAMPLES_PER_FRAME 1024
 #define MIN_AAC_FRAME 16     /* a content-bearing 1024-sample AAC-LC frame is never this small */
 #define MAX_AAC_FRAME 768    /* spec cap: 6144 bits per SCE (768 bytes/channel) */
+/* The walk resyncs across each audio chunk (raw AAC between video chunks: about 2 s of
+ * 16 kHz audio, a few KB). A resync longer than this is not audio: it is the end of the
+ * data actually written, followed by whatever the card's free space held before (old
+ * recordings, which still contain valid-looking HEVC). Stop there instead of indexing them. */
+#define MAX_RESYNC (256*1024)
 
 static uint8_t *D; static long DLEN;
 static uint32_t rd32(long p){return (D[p]<<24)|(D[p+1]<<16)|(D[p+2]<<8)|D[p+3];}
@@ -47,7 +67,7 @@ static uint32_t rd32_r(uint8_t*b,long p){return (b[p]<<24)|(b[p+1]<<16)|(b[p+2]<
 static uint16_t rd16_r(uint8_t*b,long p){return (b[p]<<8)|b[p+1];}
 
 /* HEVC NAL helpers (functions, not macros, to avoid name-collision bugs) */
-static long g_md1;
+static long g_md1; static long g_resync_stop=-1;
 static int valid_nal(long p, long *len){          /* returns NAL type, or -1 */
     if(p+5>g_md1) return -1;
     long l=rd32(p);
@@ -134,8 +154,11 @@ static long a_off[MAXSAMP]; static uint32_t a_sz[MAXSAMP];
 static long ac_off[MAXGAP]; static uint32_t ac_n[MAXGAP];
 
 int main(int argc,char**argv){
-    if(argc<3){ fprintf(stderr,"usage: %s <orphan.mp4> <reference.mp4>\n",argv[0]); return 1; }
+    int probe=0;
+    if(argc>1 && !strcmp(argv[1],"--probe")){ probe=1; argv++; argc--; }
+    if(argc<3){ fprintf(stderr,"usage: %s [--probe] <orphan.mp4> <reference.mp4>\n",argv[0]); return 1; }
     int g_dbg = getenv("REC_DEBUG")!=NULL;
+    struct stat st0; int have_st0 = stat(argv[1],&st0)==0;
     /* mmap the orphan (demand-paged). Segments are ~790 MB but the camera has
      * ~240 MB RAM and no swap, so malloc+fread would OOM; mmap keeps only the
      * pages the NAL walk touches resident (clean, file-backed, reclaimable). */
@@ -147,10 +170,25 @@ int main(int argc,char**argv){
 
     long bsz,bhdr;
     /* already valid? if a moov exists, nothing to do */
-    if(box_in(D,0,DLEN,"moov",&bsz,&bhdr)>=0){ fprintf(stderr,"already has moov; skip\n"); return 2; }
+    int has_moov = box_in(D,0,DLEN,"moov",&bsz,&bhdr)>=0;
+    if(has_moov && !probe){ fprintf(stderr,"already has moov; skip\n"); return 2; }
     long mdat=box_in(D,0,DLEN,"mdat",&bsz,&bhdr);
-    if(mdat<0){ fprintf(stderr,"no mdat\n"); return 3; }   /* unrecoverable */
+    if(mdat<0){ fprintf(stderr,"PROBE size=%ld moov=%d mdat=none\n",DLEN,has_moov); fprintf(stderr,"no mdat\n"); return 3; }   /* unrecoverable */
+    long mdat_declared=bsz;
     long md0=mdat+bhdr, md1=mdat+bsz; if(md1>DLEN) md1=DLEN;
+    /* Without a moov the declared mdat size is not a record of what was written (it can be
+     * a placeholder), so walk to the end of the file; the walk itself finds where the
+     * frame data stops. */
+    if(!has_moov) md1=DLEN;
+    /* the front hole: ftyp, then skip/free boxes (a repair stopped mid-write leaves a
+     * 'free' box in front of the 'skip'), then the mdat */
+    long hole=-1, hole_sz=0;
+    { long fsz,fhd; long ft=box_in(D,0,DLEN,"ftyp",&fsz,&fhd);
+      if(ft==0 && fsz>=8 && fsz+8<=mdat){ long h=fsz;
+        while(h+8<=mdat){ long hs=rd32(h);
+          if(hs<8 || (memcmp(D+h+4,"skip",4) && memcmp(D+h+4,"free",4))) break;
+          h+=hs; }
+        if(h==mdat){ hole=fsz; hole_sz=mdat-fsz; } } }
     g_md1=md1;
 
     /* ---- conservative video walk (records audio gaps as a side effect) ---- */
@@ -174,8 +212,16 @@ int main(int argc,char**argv){
         } else {
             if(cur_coff>=0){ if(NC<MAXSAMP){ c_off[NC]=cur_coff; c_n[NC]=cur_cn; NC++; } cur_coff=-1; }
             long q=p+1; int found=0;
-            while(q+8<=md1){ if(chain(q,5)){found=1;break;} q++; }
+            while(q+8<=md1 && q-p<=MAX_RESYNC){ if(chain(q,5)){found=1;break;} q++; }
+            if(!found && q-p>MAX_RESYNC) g_resync_stop=p;
             long gend = found ? q : md1;            /* gap = audio chunk (or trailing audio) */
+            if(!found){
+                /* The trailing audio chunk is followed by the end of what was written, then
+                 * the card's old contents, which can hold old audio that decodes cleanly.
+                 * Bound it by the largest audio chunk seen so far in this file. */
+                long cap=16384; for(long gi=0;gi<NG;gi++) if(g_len[gi]+g_len[gi]/8+1024>cap) cap=g_len[gi]+g_len[gi]/8+1024;
+                if(gend-p>cap) gend=p+cap;
+            }
             if(gend>p && NG<MAXGAP){ g_off[NG]=p; g_len[NG]=gend-p; NG++;
                 if(g_dbg) fprintf(stderr,"GAP %ld off=%ld len=%ld found=%d\n",NG-1,p,gend-p,found); }
             if(!found) break;
@@ -183,8 +229,13 @@ int main(int argc,char**argv){
         }
     }
     if(cur_coff>=0){ if(NC<MAXSAMP){ c_off[NC]=cur_coff; c_n[NC]=cur_cn; NC++; } }
+    long NK=0, lastkey=-1; for(long i=0;i<N;i++) if(s_key[i]){ NK++; lastkey=s_off[i]; }
+    long vend = N>0 ? s_off[N-1]+s_sz[N-1] : md0;
+    fprintf(stderr,"PROBE size=%ld moov=%d hole=%ld+%ld mdat=%ld declared=%ld frames=%ld keyframes=%ld"
+                   " last_frame=%ld last_key=%ld video_end=%ld past_video_end=%ld resync_stop=%ld\n",
+            DLEN,has_moov,hole,hole_sz,mdat,mdat_declared,N,NK,N>0?s_off[N-1]:-1,lastkey,vend,DLEN-vend,g_resync_stop);
+    if(probe) return 4;
     if(N<1){ fprintf(stderr,"no video samples recovered\n"); return 3; }  /* unrecoverable */
-    long NK=0; for(long i=0;i<N;i++) if(s_key[i]) NK++;
     fprintf(stderr,"recovered %ld video samples in %ld chunks, %ld keyframes, %ld audio gaps\n",N,NC,NK,NG);
 
     /* ---- reference templates ---- */
@@ -373,12 +424,14 @@ int main(int argc,char**argv){
       }
     ob_box_end(mv);
 
-    /* ---- finalize: fix mdat size to the real (power-cut-truncated) content length,
-     * then write the moov right after it. A power-cut leaves the mdat header declaring
-     * its original (larger) size; without this fix players hunt for moov past the real
-     * data and report "moov atom not found". The mdat bytes don't move, so stco stays
-     * valid. ---- */
-    long mdat_content = md1 - mdat;
+    /* ---- finalize. The data that counts ends with the last indexed sample (video or
+     * audio); anything after it is a frame cut off mid-write or the card's old contents.
+     * The mdat is resized to end there and the file is truncated to it, so the repaired
+     * file carries no stale bytes. The mdat bytes do not move, so stco stays valid. ---- */
+    long dend = vend;
+    for(long i=0;i<NA;i++){ long e=a_off[i]+a_sz[i]; if(e>dend) dend=e; }
+    if(dend>md1) dend=md1;
+    long mdat_content = dend - mdat;
     munmap(D,(size_t)DLEN); D=NULL; munmap(R,(size_t)RLEN);  /* done reading; release before the in-place write */
     /* Crash-safe in-place commit. Recovery runs at boot, right after a power
      * event, so a second cut mid-write must not leave a findable-but-truncated
@@ -388,6 +441,8 @@ int main(int argc,char**argv){
      * atomic commit. A crash before the flip leaves a 'free' box (ignored by every
      * player) and the clip is simply re-recovered, idempotently, on the next boot. */
     OB[4]='f'; OB[5]='r'; OB[6]='e'; OB[7]='e';   /* moov tag -> placeholder until the commit below */
+    int in_hole = hole>0 && (OL==hole_sz || OL+8<=hole_sz);
+    long moov_at = in_hole ? hole : dend;
     f=fopen(argv[1],"r+b"); if(!f){perror("finalize");return 1;}
     if(bhdr==8){
         uint8_t hb[4]={(uint8_t)(mdat_content>>24),(uint8_t)(mdat_content>>16),(uint8_t)(mdat_content>>8),(uint8_t)mdat_content};
@@ -397,16 +452,22 @@ int main(int argc,char**argv){
         for(int i=0;i<8;i++) hb[i]=(uint8_t)(v>>(56-8*i));
         fseek(f,mdat+8,SEEK_SET); if(fwrite(hb,1,8,f)!=8){fclose(f);return 1;}
     }
-    fseek(f,md1,SEEK_SET);
+    fseek(f,moov_at,SEEK_SET);
     if(fwrite(OB,1,OL,f)!=(size_t)OL){fclose(f);return 1;}
+    if(in_hole && OL<hole_sz){   /* the rest of the hole stays a skip box, as in the camera's own files */
+        long rest=hole_sz-OL; uint8_t sk[8]={(uint8_t)(rest>>24),(uint8_t)(rest>>16),(uint8_t)(rest>>8),(uint8_t)rest,'s','k','i','p'};
+        if(fwrite(sk,1,8,f)!=8){fclose(f);return 1;}
+    }
     fflush(f); fsync(fileno(f));
-    if(ftruncate(fileno(f), md1+OL)!=0){ /* best-effort: leftover tail is harmless if it fails */ }
+    if(ftruncate(fileno(f), in_hole ? dend : dend+OL)!=0){ /* best-effort: leftover tail is harmless if it fails */ }
     fsync(fileno(f));
     /* commit: publish the moov tag last, as one aligned 4-byte write */
-    { uint8_t mv[4]={'m','o','o','v'}; fseek(f,md1+4,SEEK_SET); if(fwrite(mv,1,4,f)!=4){fclose(f);return 1;} }
+    { uint8_t mv[4]={'m','o','o','v'}; fseek(f,moov_at+4,SEEK_SET); if(fwrite(mv,1,4,f)!=4){fclose(f);return 1;} }
     fflush(f); fsync(fileno(f));
+    if(have_st0){ struct timespec ts[2]={st0.st_atim,st0.st_mtim}; futimens(fileno(f),ts); fsync(fileno(f)); }
     fclose(f);
-    fprintf(stderr,"mdat=%ld bytes; appended %ld-byte moov; recovery OK\n",mdat_content,OL);
+    fprintf(stderr,"mdat=%ld bytes (dropped %ld bytes after the last sample); %s %ld-byte moov; recovery OK\n",
+            mdat_content,DLEN-dend,in_hole?"wrote into the front hole a":"appended a",OL);
     printf("RECOVERED_DURATION_SEC=%u\n",(unsigned)(dur_media/(media_ts?media_ts:1)));  /* for boot script rename */
     return 0;
 }
