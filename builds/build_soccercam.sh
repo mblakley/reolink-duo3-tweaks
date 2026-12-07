@@ -5,8 +5,9 @@
 #   - HTTP /downloadfile/ unlock                       (device, app)
 #   - Main-stream bitrate cap -> <kbps>                (router, app)
 #   - Free-space reserve 500MiB -> <reserve_gb> GiB    (libStorageFileManager, app)
-#   - /etc/init.d/S99_NetState  v3    home/away recording, stub cleanup, and
-#                                     periodic segment rollover while away      (rootfs)
+#   - Recording file length 300 s -> REC_SPLIT_SECS (60) (recorder, app)
+#   - /etc/init.d/S99_NetState  v3    home/away recording and stub cleanup; the
+#                                     forced off/on rollover is OFF by default  (rootfs)
 #   - /usr/bin/recover_mp4 + /etc/init.d/S35_RecRecover   power-cut recovery   (rootfs)
 #   - /usr/bin/lut2d_ioctl + /etc/init.d/S98_StitchCal    seam calibration: a
 #                                     file drop on the SD card, re-applied at
@@ -53,13 +54,21 @@
 #
 # Any other value is an error. The manifest records the choice (rootshell=).
 #
-# WHY v3. The camera finalises an MP4 only when recording STOPS, so a power cut
-# mid-session loses the entire session -- not a truncated tail, the whole file
-# (2026-08-22: a ~435 MB main stream was absent from the card, df confirming the
-# space was never consumed). v3 turns recording off and straight back on every
-# ROLLOVER_SECS while away, bounding the loss to one interval. Measured on
-# hardware, the toggle costs ~0.5 s of DUPLICATED content and drops no frames,
-# because the pre-record buffer backfills it.
+# WHY THE RECORDER PATCH (2026-12-06). The camera's recorder closes a finished
+# file every 300 s on its own, seamlessly (no overlap, no gap: measured on
+# 2026-06-15 and 2026-07-06). A power cut can cost the file still open, so the
+# shorter that file, the less is at risk. The 300 is a constant in the stock
+# `recorder` (`mov w2, #300` at file offset 0xea78; `mov w0, #120` at 0xea88 is
+# the same check's other branch); step 4b sets both to REC_SPLIT_SECS. The API's
+# packTime offers 5 minutes at the shortest, which is what the camera already
+# does. Details: docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md.
+#
+# The forced rollover in S99_NetState v3 (recording off, sync, on, every
+# ROLLOVER_SECS) did the same job by toggling recording. Each toggle makes the
+# new file start from the camera's pre-record buffer, so consecutive files
+# repeat 1.8-3.85 s of video (docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md).
+# It is now OFF by default (ROLLOVER_SECS=0) and kept only as a fallback that
+# needs no reflash: /mnt/sda/netstate/rollover_secs.
 #
 # WHY THIS NEEDS A FLASH AT ALL. /etc/init.d is squashfs and read-only, so the
 # hook itself cannot be dropped onto the SD card. It is baked ONCE; every
@@ -89,7 +98,7 @@
 # without them the build fails, it does not skip the gate.
 #
 # Usage:
-#   [SOCCERCAM_ROOTSHELL=none|recovery|lan] [ROLLOVER_SECS=60] [SOCCERCAM_COMMIT=<hash>] \
+#   [SOCCERCAM_ROOTSHELL=none|recovery|lan] [REC_SPLIT_SECS=60] [ROLLOVER_SECS=0] [SOCCERCAM_COMMIT=<hash>] \
 #   bash build_soccercam.sh <stock.pak> <out.pak> <kbps> <user> <pass> <reserve_gb> <home_mac> [more_macs...]
 #
 # <user> and <pass> are the camera login S99_NetState uses to switch recording.
@@ -123,12 +132,25 @@ case "$(basename "$OUT")" in
      echo "         the camera's Local Upgrade will reject it." >&2 ;;
 esac
 
-# Segment rollover interval, in seconds, baked in as the default. Overridable at
-# runtime by dropping /mnt/sda/netstate/rollover_secs. 0 disables rollover.
-# 60 s is the shipped default: measured on hardware, one rollover costs ~0.5 s of
-# DUPLICATED content (the pre-record buffer backfills the toggle) and loses
-# nothing, so a tight loss bound is close to free. See the v3 template header.
-ROLLOVER_SECS="${ROLLOVER_SECS:-60}"
+# Length of each recording file, in seconds: the recorder's own split, patched in
+# step 4b. 60 by default. Every file starts on a keyframe and the GOP is 2 s
+# (stock 300 s files are exactly 6000 frames at 20 fps), so keep it a multiple
+# of 2. Bounded to 30-300: below 30 nothing is measured, and 300 is stock.
+REC_SPLIT_SECS="${REC_SPLIT_SECS:-60}"
+case "$REC_SPLIT_SECS" in
+  ''|*[!0-9]*) echo "ERROR: REC_SPLIT_SECS must be an integer, got '$REC_SPLIT_SECS'"; exit 1 ;;
+esac
+if [[ "$REC_SPLIT_SECS" -lt 30 || "$REC_SPLIT_SECS" -gt 300 || $((REC_SPLIT_SECS % 2)) -ne 0 ]]; then
+  echo "ERROR: REC_SPLIT_SECS=$REC_SPLIT_SECS must be even and within 30..300"; exit 1
+fi
+
+# Forced segment rollover interval (S99_NetState v3), in seconds, baked in as the
+# default. 0 = off, which is the shipped default since 2026-12-06: the recorder's
+# own split (step 4b) closes files without toggling recording. Overridable at
+# runtime by dropping /mnt/sda/netstate/rollover_secs (min 15), the fallback if
+# the native split ever misbehaves. A forced rollover repeats 1.8-3.85 s of video
+# per file at field bitrates (docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md).
+ROLLOVER_SECS="${ROLLOVER_SECS:-0}"
 case "$ROLLOVER_SECS" in
   ''|*[!0-9]*) echo "ERROR: ROLLOVER_SECS must be a non-negative integer, got '$ROLLOVER_SECS'"; exit 1 ;;
 esac
@@ -151,6 +173,7 @@ for x in "$NS_TPL" "$REC_SH" "$REC_C" "$SC_SH" "$LUT_C" "$RS_SH"; do
   [[ -f "$x" ]] || { echo "ERROR: missing $x"; exit 1; }
 done
 command -v aarch64-linux-gnu-gcc >/dev/null || { echo "ERROR: need aarch64-linux-gnu-gcc"; exit 1; }
+command -v aarch64-linux-gnu-objdump >/dev/null || { echo "ERROR: need aarch64-linux-gnu-objdump (binutils-aarch64-linux-gnu)"; exit 1; }
 WORK="$(mktemp -d)"; trap "rm -rf '$WORK'" EXIT; cd "$WORK"
 # Steps 1-11 write the pak WITHOUT the encoder layer here, under the final name
 # (the manifest records it); step 12 turns it into <out.pak>.
@@ -200,6 +223,44 @@ d=bytearray(open(SO,"rb").read())
 assert bytes(d[OFF:OFF+4])==CUR, "reserve site mismatch"
 d[OFF:OFF+4]=new; open(SO,"wb").write(bytes(d)); print(f"   reserve {$RES_GB}GiB ({new.hex()})")
 PY
+
+echo "==> 4b) recording file length 300 s -> ${REC_SPLIT_SECS} s (recorder)"
+# The recorder's time split (stock recorder, function at VA 0x40ea14; the binary
+# maps at VA 0x400000, so file offset = VA - 0x400000):
+#   0xea78  mov w2, #300   length used normally                     52802582
+#   0xea88  mov w0, #120   length used while an ISP notify flag is set  52800f00
+# followed by `cmp w1, w2; cset ge` against |now - file start|. Both are set to
+# REC_SPLIT_SECS so the length does not depend on that flag.
+python3 - <<PY
+R="app_unpacked/recorder"; N=$REC_SPLIT_SECS
+SITES=[(0xea78,0x52802582,2),(0xea88,0x52800f00,0)]   # (offset, stock word, register)
+d=bytearray(open(R,"rb").read())
+for off,stock,rd in SITES:
+    cur=int.from_bytes(d[off:off+4],"little")
+    assert cur==stock, f"recorder site 0x{off:x}: expected {stock:08x}, found {cur:08x} -- not the stock 4867 recorder"
+    new=0x52800000|(N<<5)|rd                                  # movz wRD, #N
+    d[off:off+4]=new.to_bytes(4,"little")
+    print(f"   0x{off:x}: {stock:08x} -> {new:08x} (mov w{rd}, #{N})")
+open(R,"wb").write(bytes(d))
+PY
+# GATE: against a fresh copy of the stock recorder, the patched one has the same
+# size and differs in no byte outside the two 4-byte sites.
+unsquashfs -no-xattrs -d recorder_ref -no-progress app_stock.bin recorder >/dev/null
+python3 - <<'PY'
+a=open("recorder_ref/recorder","rb").read(); b=open("app_unpacked/recorder","rb").read()
+assert len(a)==len(b), "recorder size changed"
+allowed=set(range(0xea78,0xea7c))|set(range(0xea88,0xea8c))
+diff=[i for i in range(len(a)) if a[i]!=b[i]]
+assert diff and set(diff)<=allowed, f"recorder differs outside the two sites: {[hex(i) for i in diff if i not in allowed][:8]}"
+print(f"   gate: {len(diff)} byte(s) differ from stock, all inside the two sites")
+PY
+# GATE: the two words decode as the instructions intended.
+DIS="$(aarch64-linux-gnu-objdump -d --start-address=0x40ea78 --stop-address=0x40ea8c app_unpacked/recorder)"
+grep -qE "40ea78:.*mov[[:space:]]+w2, #0x$(printf '%x' "$REC_SPLIT_SECS")\b" <<<"$DIS" \
+  || { echo "ERROR: recorder 0x40ea78 does not decode as mov w2, #$REC_SPLIT_SECS"; exit 1; }
+grep -qE "40ea88:.*mov[[:space:]]+w0, #0x$(printf '%x' "$REC_SPLIT_SECS")\b" <<<"$DIS" \
+  || { echo "ERROR: recorder 0x40ea88 does not decode as mov w0, #$REC_SPLIT_SECS"; exit 1; }
+echo "   gate: both sites decode as mov #$REC_SPLIT_SECS"
 
 echo "==> 5) install S99_NetState v3 (rollover=${ROLLOVER_SECS}s)"
 python3 - <<PY
@@ -352,6 +413,7 @@ kbps=$KBPS
 reserve_gb=$RES_GB
 netstate=v3
 rollover_secs=$ROLLOVER_SECS
+rec_split_secs=$REC_SPLIT_SECS
 recover=yes
 audio=$AUDIO
 stitchcal=S98+lut2d_ioctl
@@ -396,8 +458,8 @@ python3 "$PAK_DIR/pak_repack.py" --check-boot-chain "$STOCK" "$FINAL" \
 
 echo "==================================================================="
 echo " SOCCERCAM: $FINAL"
-echo " Download unlock, bitrate cap, free-space reserve, home/away recording with"
-echo " rollover, power-cut recovery, seam calibration, picture-region quality,"
+echo " Download unlock, bitrate cap, free-space reserve, ${REC_SPLIT_SECS} s recording files,"
+echo " home/away recording, power-cut recovery, seam calibration, picture-region quality,"
 echo " and a higher bitrate while recording."
 echo " Boot chain verified identical to stock; recording defaults to off at home."
 echo
@@ -428,10 +490,16 @@ esac
 echo
 echo " This pak contains the camera login you passed, in plain text. Do not share it."
 echo
-echo " S99_NetState v3: segments roll every ${ROLLOVER_SECS}s while AWAY, so an abrupt"
-echo " power cut costs one interval instead of the whole session. Retune with a"
-echo " file drop, no reflash:"
-echo "   /mnt/sda/netstate/rollover_secs   seconds per segment (0 disables, min 15)"
+echo " Recording files: the camera's recorder closes a file every ${REC_SPLIT_SECS} s on its own,"
+echo " with no overlap or gap, so a power cut puts at most the open file at risk."
+if [[ "$ROLLOVER_SECS" == 0 ]]; then
+  echo " S99_NetState v3: forced rollover OFF. Fallback without a reflash, if the"
+  echo " native split ever misbehaves (each forced roll repeats 2-4 s of video):"
+else
+  echo " S99_NetState v3: forced rollover every ${ROLLOVER_SECS}s while AWAY (repeats"
+  echo " 2-4 s of video per file). Retune or switch off without a reflash:"
+fi
+echo "   /mnt/sda/netstate/rollover_secs   seconds per segment (0 = off, min 15)"
 echo
 echo " After flashing, a calibration is a FILE DROP, not a reflash:"
 echo "   /mnt/sda/stitchcal/anchors.txt   the correction"

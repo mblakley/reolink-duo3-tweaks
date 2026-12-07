@@ -79,7 +79,7 @@ Two things combine, both in the camera's recorder rather than our code:
 
 1. **The name's start is backdated to the pre-record window.** On 4932 the daemon logs
    `roll #N: segment closed and reopened` right after the ON returns (log times are UTC; the camera
-   names files in local time, UTC-5 now). For 29 of the 31 rolls on 2026-12-06, the log line is 3 s
+   names files in local time, Eastern standard time, UTC-5). For 29 of the 31 rolls on 2026-12-06, the log line is 3 s
    after the new file's name start (the other two are 2 s and 4 s). The name's end matches A's last
    frame (18:11:22 above) and comes 0–2 s before the next roll's log line, which is the OFF.
 2. **The data starts at the IDR at or before that backdated time.** The first frame precedes the
@@ -97,7 +97,7 @@ before it on 4931/4932. The backdating grew by about one GOP between those build
 
 Between 4928 and 4931 the root filesystem differs in four files (BUILD_LOG). The only one that touches
 the encoder is the new `S39_Bitrate` (35 Mbps while recording). It does not act per rollover:
-`bitrate.log` shows one rate set per session (2026-12-06 23:09:34 UTC, "70000000 bits per 40-frame
+`bitrate.log` shows one rate set per session (2026-12-06 18:09:34 EST, 23:09:34 UTC in the log; "70000000 bits per 40-frame
 interval") and nothing at the 31 rolls that followed. But every pre-4931 sample is a static home scene
 at 1.2–2.2 Mbps, and every 4931/4932 sample is a real scene at 7–11 Mbps. So the data cannot separate
 **S39** from **content bitrate**.

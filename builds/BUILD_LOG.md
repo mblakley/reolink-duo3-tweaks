@@ -14,6 +14,12 @@ or recover to.
 > the name differed — `soccercam_SIMPLE_fixes_4897.pak` rejected,
 > `IPC_…4897…_soccercam_v2.pak` accepted.)
 
+## 4933 — 60 s recording files from the camera's own split — CURRENT ON THE CAMERA (flashed 2026-12-06 19:51 EST)
+
+| File | Notes |
+|---|---|
+| **`IPC_…4933…_soccercam.pak`** (`287f7aa5…`, CRC `0x4b53ea59`) | **CURRENT ON THE CAMERA.** **Flashed 2026-12-06 19:51 EST (00:51 UTC in the netstate log)** with `flash/flash_pak.py` after a camera reboot (upgrade code 0; down at 8 s, back up at 88 s). The first attempt failed at UpgradePrepare with -6 "please login first" on every retry, although the same fresh token answered GetDevInfo and 4 admin sessions coexisted; the cause is unknown (the -6 comes from `cgiserver.cgi`'s per-session dispatch, not token expiry), and the reboot cleared it. **On camera after the flash (read over HTTP):** `build.txt` names 4933 with `rec_split_secs=60`, `rollover_secs=0`; the netstate log shows `state -> home: recording DISABLED` and a stub clean with nothing to delete; no `rollover_secs`, `override` or `no_stub_clean` file on the card, so the built-in defaults apply; `bitrate.log` shows the daemon started with 35 Mbps for recording. Built 2026-12-06. `build_soccercam.sh` at `a710195`, the same arguments as 4932 (20480 kbps, 20 GiB reserve, `SOCCERCAM_ROOTSHELL=recovery`, the same login and home routers), Helix at `0c7c67a`. **New:** step 4b patches the stock `recorder`'s own file length 300 s → 60 s (`0xea78` `52802582`→`52800782`, `0xea88` `52800f00`→`52800780`); the S99_NetState v3 forced rollover defaults to **0 (off)**, kept as a no-reflash fallback (`/mnt/sda/netstate/rollover_secs`); manifest `rec_split_secs=60`, `rollover_secs=0`. **Gates passed:** stock words at both sites; recorder differs from stock in 3 bytes, all inside the two sites; both decode as `mov #0x3c`; netstate (14), roiqp (42), fieldroi (68) and bitrate (42) daemon tests; boot chain byte-identical to stock; does not record at home; CRC. **Read back from the finished pak** (independently of the builder): `build.txt` as above, `ROLLOVER_SECS_DEFAULT="0"`, the recorder diff and decode. **Verified on the camera 2026-12-06** (27-minute field-kit session, `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md` §6): 27 files of 1200 frames, seamless at all 26 boundaries (no shared packets, burned-in clock continuous), no forced rolls, 35 Mbps set, no decode errors. At the power pull the open main-stream file (~36 s) was lost, deleted by the camera's own boot scan; accepted by Mark ("I'm ok losing a minute"). Card housekeeping not yet tested. Why: `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md`, `docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md`. |
+
 ## Recovery artifacts (`…/RECOVERY/`)
 | File | sha256 | What |
 |---|---|---|
@@ -33,7 +39,7 @@ Contents (layered on stock 4867):
 
 Build: `builds/build_soccercam_v2.sh` (driven by `/tmp` wrapper that carries creds/MAC from 4896).
 
-## The full custom build — 4931 CURRENT ON THE CAMERA (flashed 2026-11-29)
+## Full custom builds 4931 and 4932 (superseded by 4933)
 
 Build: one command, `builds/build_soccercam.sh` (arguments as in
 `docs/PATCHING_GUIDE.md`, Step 4). From 2026-11-29 it runs the encoder layer
@@ -42,8 +48,8 @@ second command and no separate base pak.
 
 | File | Notes |
 |---|---|
-| **`IPC_…4931…_soccercam_lan.pak`** (`afba977c…`, CRC `0x38850cb2`) | **CURRENT ON THE CAMERA. Flashed 2026-11-29** (48 s upload, back up in 88 s). Built at `00f028e` with `SOCCERCAM_ROOTSHELL=lan` and the 4921 pak's own arguments (20480 kbps, 20 GiB reserve, 60 s rollover, the same login and home routers). Against 4928 the root filesystem differs in exactly four files: `S39_Bitrate` and `/etc/soccercam_bitrate.conf.default` (new), `S99_NetState` (the two changes below, and nothing else; the login and home-router lines are identical) and `/etc/soccercam_build`; `app` is byte-identical. **New in it:** `S39_Bitrate` (35 Mbps while recording, the camera's own rate otherwise; `bitrate=S39(mbps=35,min_qp=25)` in `build.txt`); `S99_NetState` leaves the day's recording folder in place after the home clean-up (the recorder does not recreate it and wrote nothing afterwards) and treats `home_macs.txt` as additions to the built-in routers. Before the flash: every gate; all four daemon tests under the camera's own busybox `ash` with the scripts taken out of this pak (42, 68, 42 and 14 checks). **On the camera:** `build.txt` names it; `S37_RoiQp`, `S38_FieldRoi`, `S39_Bitrate`, `S99_NetState` running; the installed `S39_Bitrate` and its default have the md5 of the source; went `home`, recording disabled, rate control at 41943040, no stub left by the boot. The installed `S39_Bitrate`, run as a second copy on a stand-in recording signal, took the encoder to 35 Mbps, to 30 with a floor of 22 from a file, and back. `home_macs.txt` with only a foreign address: stayed home, no recording in 100 s. Two recordings with a clean-up between and no reboot: both wrote a file, the folder stayed. A one-minute 35 Mbps recording decodes cleanly. Details: `training/docs/EXPERIMENTS.md`, EXP-ENC-15. Left with the hook off, the bands off, no `bitrate.conf` on the card (so the baked 35 Mbps applies when it records). |
-| `IPC_…4932…_soccercam.pak` (`a6c886b4…`, CRC `0x7b1bda1e`) | **Built 2026-11-29, NOT flashed.** The same build with `SOCCERCAM_ROOTSHELL=recovery`: identical to 4931 except `S36_RootShell` listens on 192.168.0.3 only and the manifest says so. This is the one to flash before the camera goes somewhere its network is shared; `runtime/camsh.py` will not reach it. Supersedes 4930. |
+| **`IPC_…4931…_soccercam_lan.pak`** (`afba977c…`, CRC `0x38850cb2`) | **Flashed 2026-11-29. Superseded.** (48 s upload, back up in 88 s). Built at `00f028e` with `SOCCERCAM_ROOTSHELL=lan` and the 4921 pak's own arguments (20480 kbps, 20 GiB reserve, 60 s rollover, the same login and home routers). Against 4928 the root filesystem differs in exactly four files: `S39_Bitrate` and `/etc/soccercam_bitrate.conf.default` (new), `S99_NetState` (the two changes below, and nothing else; the login and home-router lines are identical) and `/etc/soccercam_build`; `app` is byte-identical. **New in it:** `S39_Bitrate` (35 Mbps while recording, the camera's own rate otherwise; `bitrate=S39(mbps=35,min_qp=25)` in `build.txt`); `S99_NetState` leaves the day's recording folder in place after the home clean-up (the recorder does not recreate it and wrote nothing afterwards) and treats `home_macs.txt` as additions to the built-in routers. Before the flash: every gate; all four daemon tests under the camera's own busybox `ash` with the scripts taken out of this pak (42, 68, 42 and 14 checks). **On the camera:** `build.txt` names it; `S37_RoiQp`, `S38_FieldRoi`, `S39_Bitrate`, `S99_NetState` running; the installed `S39_Bitrate` and its default have the md5 of the source; went `home`, recording disabled, rate control at 41943040, no stub left by the boot. The installed `S39_Bitrate`, run as a second copy on a stand-in recording signal, took the encoder to 35 Mbps, to 30 with a floor of 22 from a file, and back. `home_macs.txt` with only a foreign address: stayed home, no recording in 100 s. Two recordings with a clean-up between and no reboot: both wrote a file, the folder stayed. A one-minute 35 Mbps recording decodes cleanly. Details: `training/docs/EXPERIMENTS.md`, EXP-ENC-15. Left with the hook off, the bands off, no `bitrate.conf` on the card (so the baked 35 Mbps applies when it records). |
+| `IPC_…4932…_soccercam.pak` (`a6c886b4…`, CRC `0x7b1bda1e`) | **Built 2026-11-29. Confirmed on the camera by readback on 2026-12-06 before the 4933 update. Flash time unknown.** The same build with `SOCCERCAM_ROOTSHELL=recovery`: identical to 4931 except `S36_RootShell` listens on 192.168.0.3 only and the manifest says so. `runtime/camsh.py` could not reach this build from the home network. Supersedes 4930. |
 
 `00f028e` (builds 4931 and 4932) is on the branch `firmware/full-custom-build`,
 which is kept for that reason.
@@ -61,6 +67,11 @@ change happened between then and 2026-08-22. The camera was unresponsive and
 on a bench from 2026-08-16 (`docs/BRICK_POSTMORTEM.md`); whether its recovery
 reset the settings was not established. Set to Eastern with daylight saving
 on 2026-11-29 through the camera's normal settings.
+Read back 2026-12-06 20:48 EST (`GetTime`, no change made): time zone UTC-5 (`timeZone` 18000),
+daylight saving on (second Sunday of March to first Sunday of November, 02:00, +1 h), not in
+daylight saving now, NTP on. The camera's local time matched the PC's Eastern time to the second.
+Recording names against file times: -8.0 h on 2026-08-16, 2026-08-22 and 2026-11-29 (before the
+change), -5.0 h on 2026-12-03 and 2026-12-06, i.e. Eastern standard time.
 
 ## "ROI/QP" firmware — superseded by the full build above (4928 was on the camera until 4931)
 
@@ -182,6 +193,12 @@ set, because `git rev-parse` refuses a `/mnt/c` worktree from WSL (dubious
 ownership). Pass it explicitly.
 
 ### Segment rollover (v3) — measured, not assumed
+
+> **Superseded 2026-12-06.** At field bitrates on 4931/4932 each rollover repeats 1.8–3.85 s of
+> video, not ~0.5 s, and the premise below (one file per session) was wrong: the stock recorder
+> closes a file every 300 s on its own. 4933 shortens that native split to 60 s and turns the
+> rollover off by default. See `docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md` and
+> `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md`. The 4920 measurements below are kept as recorded.
 
 Measured on the camera at build 4920 before the v3 build, driving `SetRecV20`
 over HTTP with the exact call shape the daemon uses (login → set → logout):

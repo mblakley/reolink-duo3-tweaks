@@ -10,24 +10,30 @@
 # field game footage already on the card) are never touched, because we only
 # delete files whose mtime is at/after this boot's start time.
 #
-# v3 change: SEGMENT ROLLOVER. The camera writes one MP4 per recording session
-# and only finalises it -- fills the pre-allocated moov at the front of the
-# file, renames to the full start_end_hash form -- when recording STOPS. Cut
-# power mid-session and the whole session is lost, not truncated: on 2026-08-22
-# a ~435 MB main stream was absent from the card entirely, with df confirming
-# the space was never consumed. Toggling recording off is what makes a file
-# durable, so while we are AWAY we do that on a timer: off -> sync -> on, every
-# ROLLOVER_SECS. A power cut then costs at most one interval instead of
-# everything.
+# v3 change: SEGMENT ROLLOVER -- OFF BY DEFAULT SINCE 2026-12-06. While away,
+# every ROLLOVER_SECS: recording off -> sync -> on, which closes the open file.
 #
-# Measured on hardware (build 4920, 2026-08-22, 10 consecutive rollovers): the
-# toggle takes ~0.6 s end to end, and the camera's pre-record buffer backfills
-# it, so consecutive segments OVERLAP by ~0.5 s (~10 frames at 20 fps) rather
-# than dropping frames. Segment start times advanced 208 s while 212.98 s of
-# content was recorded. Nothing is lost per rollover; ~0.5 s is duplicated. If
-# the pre-record buffer ever fails to cover the toggle (it is a fixed-size ring,
-# so a much higher bitrate could shorten it), the worst case degrades to a gap
-# equal to the toggle time, ~0.6 s -- still bounded and sub-second.
+# Why it existed, and why it is now off: it was written believing the camera
+# writes ONE MP4 per recording session and finalises it only when recording
+# stops, so a power cut loses the whole session (2026-08-22: a ~435 MB main
+# stream was absent from the card). That belief was wrong. The stock recorder
+# closes a finished file every 300 s on its own, seamlessly (2026-06-15 and
+# 2026-07-06: 19 and 20 files, no overlap, no gap). Both 2026-08-22 sessions
+# were shorter than 300 s (127 s and ~168 s), which is why each was one file.
+# A power cut costs the file still open, not the session.
+#
+# The build now shortens the recorder's own split to REC_SPLIT_SECS (60 s,
+# builds/build_soccercam.sh step 4b), which bounds the loss the same way
+# without toggling anything. The toggle had a cost: the camera starts each new
+# file from its pre-record buffer at a keyframe, so consecutive files repeat
+# 1.8-3.85 s of video at field bitrates (4932, 2026-12-06), not the ~0.5 s
+# measured on a still indoor scene at 4920. See
+# docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md and
+# docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md.
+#
+# The rollover code is kept as a fallback that needs no reflash: write a number
+# of seconds (>= 15) to /mnt/sda/netstate/rollover_secs. 0 or no file = off
+# (the built-in default, %%ROLLOVER_SECS%% here).
 #
 # v3 also makes set_record_state() LOG OUT. The camera allows a maximum of 5
 # concurrent API sessions ("max session", rspCode -5) and a token's lease is
@@ -42,7 +48,7 @@
 #   /mnt/sda/netstate/home_macs.txt  - one MAC per line, ADDED to the baked-in list
 #   /mnt/sda/netstate/override       - presence => daemon yields, you control rec
 #   /mnt/sda/netstate/no_stub_clean  - presence => disable home-stub cleanup
-#   /mnt/sda/netstate/rollover_secs  - segment length in seconds; 0 disables
+#   /mnt/sda/netstate/rollover_secs  - forced rollover in seconds (>= 15); 0 = off
 #   /mnt/sda/netstate/log            - decision log (auto-rotates at 256 KB)
 
 HOME_MACS_DEFAULT="%%HOME_MACS%%"
