@@ -9,6 +9,13 @@ script=${1:-"$here/../runtime/recover/S35_RecRecover"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+if [[ $# -ge 2 ]]; then
+    export RECOVER_WATCHDOG=$2
+else
+    "${CC:-cc}" -DNO_AUDIO -O2 "$here/../recover/recover_mp4.c" -o "$work/recover_watchdog"
+    export RECOVER_WATCHDOG="$work/recover_watchdog"
+fi
+
 export TEST_PID="$work/tool.pid"
 export TEST_TRACE="$work/trace"
 export RECOVER_PRE_MNT="$work/card"
@@ -18,10 +25,11 @@ export RECOVER_TOOL="$work/bin/recover_mp4"
 export RECOVER_DEV_WAIT=0
 export RECOVER_LIMIT=1
 export RECOVER_DEVS="$work/card-device"
+export TEST_FAIL_UMOUNT=0 TEST_RECOVER=0
 
 mkdir -p "$work/bin" "$RECOVER_PRE_MNT/Mp4Record/20261206" "$RECOVER_PRE_MNT/recover"
 mknod "$RECOVER_DEVS" b 240 0
-touch "$RECOVER_PRE_MNT/Mp4Record/20261206/RecM09_20261206_000000_000000.mp4"
+touch "$RECOVER_PRE_MNT/Mp4Record/20261206/RecM09_20261206_000000_000000_offline.mp4"
 
 cat >"$work/bin/blkid" <<'STUB'
 #!/bin/sh
@@ -35,25 +43,47 @@ printf 'mount\n' >> "$TEST_TRACE"
 STUB
 cat >"$work/bin/umount" <<'STUB'
 #!/bin/sh
+if [ "$TEST_FAIL_UMOUNT" = 1 ]; then
+    echo "umount failed ($*)" >> "$TEST_TRACE"
+    exit 1
+fi
 if [ -f "$TEST_PID" ]; then
-    p=$(cat "$TEST_PID")
-    if [ -r "/proc/$p/stat" ] && [ "$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null)" != Z ]; then
-        printf 'mount still held by recovery tool\n' >> "$TEST_TRACE"
-        exit 1
-    fi
+    while read -r p; do
+        if [ -r "/proc/$p/stat" ] && [ "$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null)" != Z ]; then
+            printf 'mount still held by recovery tool\n' >> "$TEST_TRACE"
+            exit 1
+        fi
+    done < "$TEST_PID"
 fi
 printf 'umount\n' >> "$TEST_TRACE"
 STUB
-printf '#!/bin/sh\nexit 0\n' > "$work/bin/sync"
+printf '%s\n' '#!/bin/sh' 'echo "global sync invoked" >> "$TEST_TRACE"' 'exit 1' > "$work/bin/sync"
 cat >"$work/bin/recover_mp4" <<'STUB'
 #!/bin/sh
+if [ "$1" = --commit-name ]; then
+    if [ -e "$2" ]; then mv -n "$2" "$3" || exit 1; fi
+    [ ! -e "$2" ] && [ -f "$3" ] && rm "$4"
+    exit $?
+fi
+if [ "$1" = --pending-duration ]; then
+    test -f "$2" && echo 'RECOVERED_DURATION_SEC=58'
+    exit $?
+fi
 kind=reference
 test "$1" != --probe || kind=probe
+test "$1" != --stage-prefix || kind=repair
 if [ "$kind" = "$TEST_HANG" ]; then
     echo "$$" > "$TEST_PID"
-    exec sleep 12
+    sleep 12 &
+    echo "$!" >> "$TEST_PID"
+    wait "$!"
 fi
 test "$kind" != probe || { echo 'PROBE mock'; exit 4; }
+if [ "$kind" = repair ] && [ "$TEST_RECOVER" = 1 ]; then
+    case "$3" in
+        *_000000_*.mp4) : > "$2.recover-state"; echo 'RECOVERED_DURATION_SEC=58'; exit 0 ;;
+    esac
+fi
 exit 2
 STUB
 chmod +x "$work/bin/"*
@@ -87,4 +117,28 @@ for hang in probe reference; do
     fi
 done
 
-echo 'PASS: pre-app recovery skips unsafe mounts and cleans up both stalled tool paths.'
+: > "$TEST_TRACE"
+TEST_FAIL_UMOUNT=1 sh "$script" pre
+grep -q 'could not release card' "$RECOVER_PRE_LOG"
+! grep -q 'card released\|lazy\|global sync invoked' "$RECOVER_PRE_LOG" "$TEST_TRACE"
+
+orphan="$RECOVER_PRE_MNT/Mp4Record/20261206/RecM09_20261206_000000_000000_offline.mp4"
+destination="$RECOVER_PRE_MNT/Mp4Record/20261206/RecM09_20261206_000000_000058_offline.mp4"
+printf '%s' repaired > "$orphan"
+printf '%s' existing > "$destination"
+TEST_RECOVER=1 sh "$script" pre
+test "$(cat "$destination")" = existing
+test "$(cat "$orphan")" = repaired
+rm "$destination"
+TEST_RECOVER=1 sh "$script" pre
+test ! -e "$orphan"
+test "$(cat "$destination")" = repaired
+receipt="$RECOVER_PRE_MNT/recover/pending/20261206/${orphan##*/}.recover-state"
+mkdir -p "${receipt%/*}"
+: > "$receipt"
+sh "$script" pre
+test ! -e "$receipt"
+test ! -d "${receipt%/*}"
+test "$(cat "$destination")" = repaired
+
+echo 'PASS: mount safeguards, stalled tool descendants, truthful release status and rename collision retry.'
