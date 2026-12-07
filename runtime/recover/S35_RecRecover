@@ -80,7 +80,7 @@ repair(){
     # measurement: probe the two newest main files, whether or not they have an index
     for f in $(ls -t "$NEWEST"RecM*.mp4 2>/dev/null | head -2); do
         run_tool --probe "$f" "$f" >"$OUT" 2>&1
-        grep '^PROBE' "$OUT" | while read -r l; do log "  $(basename "$f"): $l"; done
+        grep '^PROBE' "$OUT" | while read -r l; do log "  ${f##*/}: $l"; done
     done
 
     # a reference good file (has a moov: the tool exits 2), newest folder first
@@ -107,7 +107,7 @@ repair(){
                 log "RECOVERED $f (dur=${dur}s)"
                 # name's end time = start + recovered duration
                 if [ -n "$dur" ]; then
-                    base=$(basename "$f"); d=$(dirname "$f"); start=$(echo "$base" | cut -d_ -f3)
+                    base=${f##*/}; d=${f%/*}; start=$(echo "$base" | cut -d_ -f3)
                     newend=$(awk -v s="$start" -v dd="$dur" 'BEGIN{h=substr(s,1,2)+0;m=substr(s,3,2)+0;se=substr(s,5,2)+0;t=h*3600+m*60+se+dd;printf "%02d%02d%02d",int(t/3600)%24,int(t/60)%60,t%60}')
                     f1=$(echo "$base" | cut -d_ -f1); f2=$(echo "$base" | cut -d_ -f2); rest=$(echo "$base" | cut -d_ -f5-)
                     nn="${f1}_${f2}_${start}_${newend}_${rest}"
