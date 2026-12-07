@@ -14,6 +14,12 @@ or recover to.
 > the name differed — `soccercam_SIMPLE_fixes_4897.pak` rejected,
 > `IPC_…4897…_soccercam_v2.pak` accepted.)
 
+## 4933 — 60 s recording files from the camera's own split (built 2026-12-06, NOT flashed)
+
+| File | Notes |
+|---|---|
+| **`IPC_…4933…_soccercam.pak`** (`287f7aa5…`, CRC `0x4b53ea59`) | **Built 2026-12-06, NOT flashed** (flashing is the owner's call). `build_soccercam.sh` at `a710195`, the same arguments as 4932 (20480 kbps, 20 GiB reserve, `SOCCERCAM_ROOTSHELL=recovery`, the same login and home routers), Helix at `0c7c67a`. **New:** step 4b patches the stock `recorder`'s own file length 300 s → 60 s (`0xea78` `52802582`→`52800782`, `0xea88` `52800f00`→`52800780`); the S99_NetState v3 forced rollover defaults to **0 (off)**, kept as a no-reflash fallback (`/mnt/sda/netstate/rollover_secs`); manifest `rec_split_secs=60`, `rollover_secs=0`. **Gates passed:** stock words at both sites; recorder differs from stock in 3 bytes, all inside the two sites; both decode as `mov #0x3c`; netstate (14), roiqp (42), fieldroi (68) and bitrate (42) daemon tests; boot chain byte-identical to stock; does not record at home; CRC. **Read back from the finished pak** (independently of the builder): `build.txt` as above, `ROLLOVER_SECS_DEFAULT="0"`, the recorder diff and decode. **Not yet verified on the camera:** the checklist in `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md` §6. Why: `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md`, `docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md`. |
+
 ## Recovery artifacts (`…/RECOVERY/`)
 | File | sha256 | What |
 |---|---|---|
@@ -182,6 +188,12 @@ set, because `git rev-parse` refuses a `/mnt/c` worktree from WSL (dubious
 ownership). Pass it explicitly.
 
 ### Segment rollover (v3) — measured, not assumed
+
+> **Superseded 2026-12-06.** At field bitrates on 4931/4932 each rollover repeats 1.8–3.85 s of
+> video, not ~0.5 s, and the premise below (one file per session) was wrong: the stock recorder
+> closes a file every 300 s on its own. 4933 shortens that native split to 60 s and turns the
+> rollover off by default. See `docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md` and
+> `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md`. The 4920 measurements below are kept as recorded.
 
 Measured on the camera at build 4920 before the v3 build, driving `SetRecV20`
 over HTTP with the exact call shape the daemon uses (login → set → logout):

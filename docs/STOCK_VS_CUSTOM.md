@@ -24,7 +24,7 @@ game, it says so.
 | Recording when you are at a field, not at home | you switch recording on and off yourself | starts by itself on any network that is not your home router's, and stays off at home | Shipped | `runtime/netstate/S99_NetState_v3.template`; seen switching off at home after every flash in `builds/BUILD_LOG.md` |
 | The junk clip recorded while the camera boots at home | kept | deleted | Shipped | `builds/BUILD_LOG.md`, build 4906; seen removing test clips on 2026-11-29 (EXP-ENC-14) |
 | Last segment of a game when the card is full | lost: the camera keeps 500 MiB free, less than one 780 MB segment | the camera keeps 20 GiB free | Shipped | cause and patch in `docs/FIRMWARE_PATCH_NOTES.md`, "Patch v20". No full-card game after the fix is on record |
-| A power cut during a game | the whole recording since it started is lost: the file is only made playable when recording stops | the file is closed and reopened every 60 s, so at most a minute is at risk | Shipped | `builds/BUILD_LOG.md`, "Segment rollover (v3)": 0.62 s per rollover, no frames lost, about half a second duplicated, on a still indoor scene |
+| A power cut during a game | the file being written when the power goes is at risk: the camera closes a finished file every 300 s on its own, so up to 5 minutes. Usually only seconds are lost (the camera itself leaves the cut file playable); once, the whole open file was lost | the camera closes a file every **60 s** on its own (a patch to its recorder), so at most a minute is at risk, with no repeated frames | **Built (4933, 2026-12-06), not yet on a camera.** 4931/4932 get the same bound by switching recording off and on every 60 s, which repeats 1.8–3.85 s of video per file | `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md`; `docs/2026-12-06_SEGMENT_OVERLAP_AT_ROLLOVER.md` |
 | The clip that was being written when the power went | discarded | rebuilt at the next boot: video, and audio where it can be recovered | Shipped | `verify/test_recover_mp4.sh`; a real 790 MB orphan recovered on the camera (`BUILD_LOG.md`, build 4903); passed again on a recording from this camera on 2026-11-29 |
 | The seam where the two lenses meet | fixed at the factory | a correction you measure once and drop on the SD card, re-applied at every boot | Shipped | `docs/STITCH_CALIBRATION.md`; a ±3 px correction applied and seen on the camera (`BUILD_LOG.md`, build 4919). This camera has no calibration on its card yet |
 | Telling which firmware a camera runs | version string only | `http://<camera>/downloadfile/soccercam/build.txt` names the build and what is in it. The camera's own Info page still shows the stock version | Shipped | read on every flash in `builds/BUILD_LOG.md` |
@@ -60,7 +60,7 @@ stock firmware:
 |---|---|
 | Recording at home: the always-on schedule records whenever the camera has power, home included. Pause it at home (the Soccer Cam tray's *Pause Recording* on Windows, or Enable Record off in the Reolink app) and switch it back on before every game, or let it record and be overwritten | Automatic: off on the home network, on anywhere else, overwrite on (`runtime/netstate/S99_NetState_v3.template`) |
 | If setup's camera settings were skipped: Enable Record and the all-hours schedule, in the Reolink app or the camera's web page | Automatic, as above. The encoder, clock and picture are not set by the firmware on either build; Soccer Cam's setup sets them, or the owner does |
-| Nothing to set, and nothing that helps: at a power cut stock loses the recording since it started (the file is made playable only when recording stops); when the card fills it loses the last segment being written (the 500 MiB reserve is smaller than one segment). Overwrite keeps it recording either way | Automatic: 60 s rollover, the cut clip rebuilt at boot, a 20 GiB reserve |
+| Nothing to set, and nothing that helps: at a power cut stock can lose the file being written, up to 5 minutes (it closes a file every 300 s); when the card fills it loses the last segment being written (the 500 MiB reserve is smaller than one segment). Overwrite keeps it recording either way | Automatic: 60 s files (4933), the cut clip rebuilt at boot, a 20 GiB reserve |
 
 On both firmwares the owner still sets the admin password (Reolink app, first
 start) and puts in and formats the microSD card.
@@ -76,7 +76,8 @@ file or folder listed in the row, in this repository (the history before 2026-12
 | HTTP download unlock (`/downloadfile/`, no login) | `builds/build_http_unlock.sh` (step 3 of `builds/build_soccercam.sh`) | `615ddc7` |
 | 20480 kbps selectable | `builds/build_bitrate_cap.sh` | `615ddc7` |
 | 35 Mbps while recording, `soccercam/bitrate.conf` | `runtime/bitrate/S39_Bitrate`, `builds/build_roi_qp.sh` | `a1ad9ba` |
-| Records away from home, not at home; home stub cleanup; 60 s rollover | `runtime/netstate/S99_NetState_v3.template` | `a1ad9ba` |
+| Records away from home, not at home; home stub cleanup; forced rollover (off by default from 4933) | `runtime/netstate/S99_NetState_v3.template` | `a710195` |
+| 60 s recording files (the recorder's own split, 300 s on stock) | `builds/build_soccercam.sh` step 4b (`recorder`) | `a710195` |
 | 20 GiB free-space reserve | `builds/build_soccercam.sh` step 4 (`libStorageFileManager.so`) | `a1ad9ba` |
 | Power-cut clip rebuilt at boot | `recover/recover_mp4.c`, `runtime/recover/S35_RecRecover` | `b02a44c` |
 | Seam calibration re-applied at boot | `runtime/stitchcal/S98_StitchCal`, `vpe/lut2d_ioctl.c` | `08f51a9` |
@@ -114,7 +115,8 @@ Plainly, for anyone deciding whether to flash:
   of a pitch is not measured, and neither is the rate the camera actually
   reaches on a pitch: the encoder stops spending once the picture is as good
   as its quality floor allows, so 35 is a ceiling, not a promise.
-- **Rollover on a game.** Measured on a still indoor scene only, up to 45 Mbps.
+- **The 60 s native split on the camera.** Built into 4933, not yet run on hardware; the checklist
+  is in `docs/2026-12-06_NATIVE_60S_FILE_SPLIT.md` §6.
 - **A snapshot taken while the camera records.**
 
 ## Not firmware

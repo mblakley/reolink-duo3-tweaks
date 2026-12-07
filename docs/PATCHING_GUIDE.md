@@ -271,7 +271,7 @@ does strictly less, and the first two leave the camera recording at home.
 | `build_bitrate_cap.sh` | + the 20480 kbps bitrate cap |
 | `build_netstate.sh` | + the first home/away recording daemon |
 | `build_soccercam_v2.sh` | + the free-space reserve and home stub cleanup |
-| `build_soccercam_comprehensive.sh` | + power-cut recovery. Everything `build_soccercam.sh` does except rollover and seam calibration, and without its two closing checks |
+| `build_soccercam_comprehensive.sh` | + power-cut recovery. Everything `build_soccercam.sh` does except the 60 s file length and seam calibration, and without its two closing checks |
 
 Experimental builders (`build_fps_cap.sh`, `build_fps_demo.sh`,
 `build_tge_retime.sh`, `build_roi_qp.sh`) are described in the README and in
@@ -286,9 +286,11 @@ last step; you do not run it yourself.
    (in `app`) so files are served directly and unthrottled.
 3. Patch the bitrate cap immediate in the `router` binary (in `app`).
 4. Patch the free-space reserve constant in `libStorageFileManager.so`
-   (500 MiB → your `<reserve-gb>`).
-5. Install `S99_NetState` v3: home/away recording, home stub cleanup, and
-   segment rollover while away.
+   (500 MiB → your `<reserve-gb>`), then the recorder's file length
+   (300 s → `REC_SPLIT_SECS`, 60 by default; step 4b, checked byte for byte).
+5. Install `S99_NetState` v3: home/away recording and home stub cleanup. Its
+   forced segment rollover is off unless `ROLLOVER_SECS` (or the SD-card file
+   `/mnt/sda/netstate/rollover_secs`) sets it.
 6. Cross-compile `recover_mp4` (static aarch64, Helix AAC linked) into
    `/usr/bin` and install the `S35_RecRecover` boot script.
 7. Cross-compile `lut2d_ioctl` and install the `S98_StitchCal` boot hook.
