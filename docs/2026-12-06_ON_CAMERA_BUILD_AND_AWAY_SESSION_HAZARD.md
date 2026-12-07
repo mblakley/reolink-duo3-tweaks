@@ -19,7 +19,7 @@ rollover_secs=60
 recover=yes
 audio=yes
 stitchcal=S98+lut2d_ioctl
-rootshell=recovery(192.168.0.3:2323)
+rootshell=recovery(...)
 commit=00f028e
 pak=IPC_NT15NA416MP.4932_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK_soccercam.pak
 roiqp=S37+kflow_videoenc_setroi_fix+multiwin
@@ -30,9 +30,9 @@ bitrate=S39(mbps=35,min_qp=25)
 ```
 
 Consequences, as seen on the camera:
-- The root shell is not on the LAN: port 2323 on the camera's LAN address refuses connections, so
-  `runtime/camsh.py` (and `hold_recording_override()`) cannot reach it from the home network. A
-  reboot does not change that: the shell binds 192.168.0.3 only, by design.
+- The root shell listens only on the isolated recovery interface. The camera refused connections
+  from the home network before and after reboot, so `runtime/camsh.py` and
+  `hold_recording_override()` could not reach it from there.
 - `GetDevInfo` still reports the stock `firmVer` (`v3.0.0.4867_2505072124`); only `build.txt`
   identifies the custom build.
 - The flash time for 4932 was not recorded. This readback documents the build present before 4933.
