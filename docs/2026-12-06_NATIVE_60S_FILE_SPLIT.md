@@ -8,9 +8,9 @@ So the camera's recorder now closes a file every **60 s by itself** (a 2-instruc
 stock `recorder`). The S99_NetState v3 forced rollover, which turned recording off and on every
 60 s, is **off by default** and stays only as a fallback that needs no reflash.
 
-Everything below was read from the stock firmware, the camera's own HTTP-readable logs, and
-recordings already on the PC or the archive. Nothing on the camera was changed. Build 4933 is
-built and **not flashed**; the hardware checklist at the end is still to run.
+Everything in §1–§4 was read from the stock firmware, the camera's own HTTP-readable logs, and
+recordings already on the PC or the archive. Build 4933 was flashed on 2026-12-07 00:51 UTC (§5);
+the recording checks in §6 are still to run.
 
 ## 1. The premise behind the rollover was wrong
 
@@ -121,7 +121,7 @@ behavior at 60 s is unmeasured. Hence the checklist.
 four months: the rollover produced them from 2026-08-22 to now, so file counts, the index and
 overwrite are already known to cope. Nothing below 60 s has been seen on this camera.
 
-## 5. Build 4933 (built, not flashed)
+## 5. Build 4933
 
 `IPC_NT15NA416MP.4933_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK_soccercam.pak`, CRC `0x4b53ea59`,
 sha256 `287f7aa51c44a68e0708fcb414782ee9707e5273e0c2fa88dab6315771573c4a`. Built at `a710195` with
@@ -133,12 +133,22 @@ finished pak, independently of the builder: the manifest lines above, `ROLLOVER_
 and the `recorder` differs from stock in 3 bytes (`0xea79`, `0xea88`, `0xea89`), decoding as
 `mov w2, #0x3c` and `mov w0, #0x3c`.
 
+**Flashed 2026-12-07 00:51 UTC (2026-12-06 ~19:51 local)** with `flash/flash_pak.py` after a camera reboot (upgrade code 0; down at 8 s, back up at 88 s). The first attempt failed at UpgradePrepare with -6 "please login first" on every retry, although the same fresh token answered GetDevInfo and 4 admin sessions coexisted; the cause is unknown (the -6 comes from `cgiserver.cgi`'s per-session dispatch, not token expiry), and the reboot cleared it.
+
+After the flash, read over HTTP: `build.txt` names 4933 with `rec_split_secs=60` and
+`rollover_secs=0`; the netstate log shows `state -> home: recording DISABLED` and a stub clean that
+found nothing to delete; the card has no `netstate/rollover_secs`, `override` or `no_stub_clean`,
+so the built-in defaults apply; `bitrate.log` shows the daemon started with 35 Mbps for recording
+(nothing to set while not recording).
+
 ## 6. Hardware verification checklist (after flashing 4933)
 
 Before trusting it at a game:
 
 1. **Identity.** `/downloadfile/soccercam/build.txt` names 4933 and reads `rec_split_secs=60`,
-   `rollover_secs=0`. The daemon log shows `rollover_default=0s` at start.
+   `rollover_secs=0`, and the card has no `netstate/rollover_secs` file. (The daemon's start banner
+   with `rollover_default=` never reaches the SD-card log, on any build, so it cannot be checked
+   there.) **Passed 2026-12-07.**
 2. **Away recording at 35 Mbps, ≥ 10 minutes, busy scene.** At home this needs the override flag (an
    operator action, bounded; remove it after and confirm the daemon resumed) or a field session.
    Check `bitrate.log` shows 35 Mbps set.
