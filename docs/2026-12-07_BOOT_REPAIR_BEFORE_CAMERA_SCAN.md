@@ -11,9 +11,11 @@ The repair keeps complete samples from the media stream through the last confirm
 - The extracted binary from build 4934 recovered the clean recording in both front-index and appended-index layouts. Both preserved 1,200 video packets, 940 audio packets, and the decoded audio. The recorded-cut fixture preserved exactly 1,182 complete video packets and 909 audio packets and decoded cleanly.
 - The media gate covered eight interruption points across the next slice's length and header. A corrupt reference was refused before moving the original or writing a repair receipt.
 - The native recovery tests exercised partial writes, failed flushes and timestamp changes, resume after interruption, and supervision of child processes. A disposable FAT image preserved the existing file on a filename collision. A second boot published the repaired recording, kept its timestamp and packet data, and released the test image normally.
-- The official builder and final package readback verified the stock boot chain, the package CRC, and the default that home networks disable recording. The finished package contains the reviewed boot hook and an audio-enabled ARM64 recovery binary. See [build 4934 in the artifact log](../builds/BUILD_LOG.md#4934--interrupted-recording-repair-before-the-sd-scan--built-and-bench-tested).
+- The official builder and final package readback verified the stock boot chain, the package CRC, and the default that home networks disable recording. The finished package contains the reviewed boot hook and an audio-enabled ARM64 recovery binary. See [build 4934 in the artifact log](../builds/BUILD_LOG.md#4934--interrupted-recording-repair-before-the-sd-scan--current-on-the-camera).
 
 ## Physical trial
+
+On December 7, the designated test camera booted 4934 and reported home recording disabled. At 23:17:33 Eastern (04:17:33 UTC) the recovery hook mounted the real vfat card and inspected 88 indexed recordings. It released the card normally at 23:17:49 Eastern (04:17:49 UTC), and the recorder's later scan listed existing files. The controlled interruption and recording acceptance checks remain pending.
 
 1. Confirm the test camera reports build 4934 after the update. Verify it starts normally and retains the expected home recording state.
 2. Start an authorized test recording. Pull power during an open main-stream file and record the time from an independent clock visible in the scene. Keep a completed neighboring clip as a control.
