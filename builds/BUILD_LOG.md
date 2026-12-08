@@ -14,6 +14,13 @@ or recover to.
 > the name differed — `soccercam_SIMPLE_fixes_4897.pak` rejected,
 > `IPC_…4897…_soccercam_v2.pak` accepted.)
 
+## 4934 — interrupted recording repair before the SD scan — built and bench-tested
+
+- Built 2026-12-07 Eastern using the standard SoccerCam builder at `b7435e28a2c86d9fa3bc43a45a1b9cc59a3efd6b`. The package is `IPC_NT15NA416MP.4934_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK_soccercam.pak`.
+- SHA-256 `a782fe885efcabad39813b643c197d16a1e5dc73852396e7f54f1e5552c3a0a0`. Stored and recomputed CRC `0xadbbf1fb`.
+- Boot chain matches stock 4867 byte for byte. The finished package passed the home recording default check. The packaged `device` and `recorder` binaries match the field-tested 4933 package byte for byte. The package manifest confirms 60-second recording files, forced rollover disabled, and audio recovery enabled.
+- The extracted AArch64 recovery binary passed the media suite. It recovered 1,182 complete video packets and 909 audio packets from the cut fixture. The physical power-cut trial is pending. See [boot-time recovery and its verification procedure](../docs/2026-12-07_BOOT_REPAIR_BEFORE_CAMERA_SCAN.md).
+
 ## 4933 — 60 s recording files from the camera's own split — CURRENT ON THE CAMERA (flashed 2026-12-06 19:51 EST)
 
 | File | Notes |
