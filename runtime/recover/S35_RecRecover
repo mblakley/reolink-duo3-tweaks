@@ -89,7 +89,7 @@ repair(){
         for dd in $DIRS; do
             dd=${dd%/}; echo "${dd##*/}"
         done
-        for pending in "$LOGD"/pending/*/RecM*.mp4.recovering "$LOGD"/pending/*/RecM*.mp4.recover-state; do
+        for pending in "$LOGD"/pending/*/RecM*.mp4.recover-state; do
             [ -f "$pending" ] || continue
             dd=${pending%/*}; echo "${dd##*/}"
         done
@@ -99,49 +99,21 @@ repair(){
         dd=$REC/$day
         work=$LOGD/pending/$day
         mkdir -p "$dd" "$work" || continue
-        for f in "$dd"/RecM*.mp4 "$work"/RecM*.mp4.recovering "$work"/RecM*.mp4.recover-state; do
-            [ -f "$f" ] || continue
-            receipt_only=0
-            case "$f" in
-                *.recover-state) receipt_only=1; f=${f%.recover-state}; [ ! -e "$f.recovering" ] || continue ;;
+        for entry in "$work"/RecM*.mp4.recover-state "$dd"/RecM*.mp4; do
+            [ -f "$entry" ] || continue
+            case "$entry" in
+                *.recover-state) prefix=${entry%.recover-state}; f=$dd/${prefix##*/} ;;
+                *) f=$entry; prefix=$work/${f##*/}; [ ! -f "$prefix.recover-state" ] || continue ;;
             esac
-            if [ "${f%/*}" = "$work" ]; then
-                base=${f##*/}; f=$dd/${base%.recovering}
-                [ ! -e "$f" ] || continue
-            fi
-            prefix=$work/${f##*/}
             [ -n "$REF" ] || [ -f "$prefix.recover-state" ] || continue
-            if [ "$receipt_only" -eq 1 ]; then
-                "$TOOL" --pending-duration "$prefix.recover-state" >"$OUT" 2>"$ERR"
-            else
-                "$TOOL" --stage-prefix "$prefix" "$f" "${REF:-$f}" >"$OUT" 2>"$ERR"
-            fi
+            "$TOOL" --stage-prefix "$prefix" "$f" "${REF:-$f}" >"$OUT" 2>"$ERR"
             rc=$?
             if [ $rc -eq 2 ]; then SKIP=$((SKIP+1)); continue; fi
             while read -r l; do log "  $l"; done <"$ERR"
             if [ $rc -eq 0 ]; then
                 dur=$(sed -n 's/.*RECOVERED_DURATION_SEC=\([0-9][0-9]*\).*/\1/p' "$OUT")
-                [ "$receipt_only" -eq 1 ] || log "RECOVERED $f (dur=${dur}s)"
-                # name's end time = start + recovered duration
-                if [ -n "$dur" ]; then
-                    base=${f##*/}; d=${f%/*}; start=$(echo "$base" | cut -d_ -f3)
-                    newend=$(awk -v s="$start" -v dd="$dur" 'BEGIN{h=substr(s,1,2)+0;m=substr(s,3,2)+0;se=substr(s,5,2)+0;t=h*3600+m*60+se+dd;printf "%02d%02d%02d",int(t/3600)%24,int(t/60)%60,t%60}')
-                    f1=$(echo "$base" | cut -d_ -f1); f2=$(echo "$base" | cut -d_ -f2); rest=$(echo "$base" | cut -d_ -f5-)
-                    case "$start/$rest" in
-                        [0-9][0-9][0-9][0-9][0-9][0-9]/*.mp4) ;;
-                        *) log "  retained unrecognized recording name: $base"; rm -f "$prefix.recover-state"; continue ;;
-                    esac
-                    nn="${f1}_${f2}_${start}_${newend}_${rest}"
-                    if [ "$nn" = "$base" ]; then
-                        rm -f "$prefix.recover-state"
-                    elif [ "$receipt_only" -eq 0 ] && { [ -e "$d/$nn" ] || [ -L "$d/$nn" ]; }; then
-                        log "  destination exists; kept original name for retry: $nn"
-                    elif "$TOOL" --commit-name "$f" "$d/$nn" "$prefix.recover-state" 2>>"$LOG"; then
-                        log "  renamed -> $nn"
-                    else
-                        log "  filename recovery pending: $nn"
-                    fi
-                fi
+                target=$(sed -n 's/^RECOVERED_PATH=//p' "$OUT")
+                log "RECOVERED $target (dur=${dur}s)"
             elif [ $rc -eq 3 ]; then
                 log "UNRECOVERABLE (left in place) $f"
             else

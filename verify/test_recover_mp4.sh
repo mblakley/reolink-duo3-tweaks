@@ -175,4 +175,62 @@ if not recovered or recovered != reference[:len(recovered)]:
 print(f"   verified {len(recovered)} complete video packets")
 PY
 
+echo "==> 7) split slice headers and damaged reference parameters"
+python3 - "$GOOD" "$W" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+reference, work = map(Path, sys.argv[1:])
+length = struct.pack(">I", 8)
+first_slice = length + b"\x02\x01\x80\0\0\0\0\0"
+continuation = length + b"\x02\x01\0\0\0\0\0\0"
+for count in range(8):
+    payload = first_slice * 2 + continuation[:count]
+    (work / f"half-slice-{count}.mp4").write_bytes(
+        struct.pack(">I4s", len(payload) + 8, b"mdat") + payload
+    )
+payload = first_slice * 2 + b"\x00\x40"
+(work / "short-trailing-data.mp4").write_bytes(
+    struct.pack(">I4s", len(payload) + 8, b"mdat") + payload
+)
+
+data = bytearray(reference.read_bytes())
+box = data.index(b"hvcC")
+config = box + 4
+assert data[config] == 1
+offset = config + 23
+for _ in range(data[config + 22]):
+    nal_type = data[offset] & 63
+    count = int.from_bytes(data[offset + 1 : offset + 3], "big")
+    offset += 3
+    for _ in range(count):
+        size = int.from_bytes(data[offset : offset + 2], "big")
+        offset += 2
+        if nal_type == 34:
+            damaged_header = bytearray(data)
+            damaged_header[offset + 1] &= 0xF8
+            (work / "damaged-header.mp4").write_bytes(damaged_header)
+            damaged_id = bytearray(data)
+            damaged_id[offset + 2] = 0x82  # PPS ID zero, SPS ID prefix outside 0..15.
+            (work / "damaged-pps-sps-id.mp4").write_bytes(damaged_id)
+            data[offset + 2 : offset + size] = bytes(size - 2)
+            (work / "damaged-pps-body.mp4").write_bytes(data)
+            sys.exit(0)
+        offset += size
+sys.exit("reference has no PPS to test")
+PY
+for count in {0..7}; do
+  probe "$W/half-slice-$count.mp4" | grep -F 'frames=1 '
+done
+probe "$W/short-trailing-data.mp4" | grep -F 'frames=2 '
+rc=0
+qemu-aarch64-static "$W/recover_mp4" --has-index "$GOOD" || rc=$?
+[[ $rc -eq 2 ]] || { echo "good reference rejected (rc=$rc)" >&2; exit 1; }
+for damage in header pps-sps-id pps-body; do
+  rc=0
+  qemu-aarch64-static "$W/recover_mp4" --has-index "$W/damaged-$damage.mp4" || rc=$?
+  [[ $rc -eq 3 ]] || { echo "damaged $damage reference accepted (rc=$rc)" >&2; exit 1; }
+done
+
 echo "==> PASS: front and appended indexes, read-only probe, unchanged mtime and clean decode."

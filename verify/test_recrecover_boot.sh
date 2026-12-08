@@ -60,15 +60,6 @@ STUB
 printf '%s\n' '#!/bin/sh' 'echo "global sync invoked" >> "$TEST_TRACE"' 'exit 1' > "$work/bin/sync"
 cat >"$work/bin/recover_mp4" <<'STUB'
 #!/bin/sh
-if [ "$1" = --commit-name ]; then
-    if [ -e "$2" ]; then mv -n "$2" "$3" || exit 1; fi
-    [ ! -e "$2" ] && [ -f "$3" ] && rm "$4"
-    exit $?
-fi
-if [ "$1" = --pending-duration ]; then
-    test -f "$2" && echo 'RECOVERED_DURATION_SEC=58'
-    exit $?
-fi
 kind=reference
 test "$1" != --probe || kind=probe
 test "$1" != --stage-prefix || kind=repair
@@ -79,9 +70,24 @@ if [ "$kind" = "$TEST_HANG" ]; then
     wait "$!"
 fi
 test "$kind" != probe || { echo 'PROBE mock'; exit 4; }
-if [ "$kind" = repair ] && [ "$TEST_RECOVER" = 1 ]; then
+if [ "$kind" = repair ]; then
     case "$3" in
-        *_000000_*.mp4) : > "$2.recover-state"; echo 'RECOVERED_DURATION_SEC=58'; exit 0 ;;
+        *_000000_000000_offline.mp4)
+            state=$2.recover-state
+            staged=$2.recovering
+            dest=${3%000000_offline.mp4}000058_offline.mp4
+            if [ "$TEST_RECOVER" = 1 ] && [ -f "$3" ]; then
+                : > "$state"
+                mv "$3" "$staged" || exit 1
+            fi
+            [ -f "$state" ] || exit 2
+            if [ -f "$staged" ]; then
+                [ ! -e "$dest" ] || exit 1
+                mv "$staged" "$dest" || exit 1
+            fi
+            [ -f "$dest" ] && rm "$state" || exit 1
+            printf 'RECOVERED_DURATION_SEC=58\nRECOVERED_PATH=%s\n' "$dest"
+            exit 0 ;;
     esac
 fi
 exit 2
@@ -117,6 +123,11 @@ for hang in probe reference; do
     fi
 done
 
+rc=0
+"$RECOVER_WATCHDOG" --watch-worker 10 sh -c 'sleep 12 & echo "$!" > "$TEST_PID"; exit 7' || rc=$?
+test "$rc" -eq 7
+test ! -e "/proc/$(cat "$TEST_PID")"
+
 : > "$TEST_TRACE"
 TEST_FAIL_UMOUNT=1 sh "$script" pre
 grep -q 'could not release card' "$RECOVER_PRE_LOG"
@@ -128,12 +139,13 @@ printf '%s' repaired > "$orphan"
 printf '%s' existing > "$destination"
 TEST_RECOVER=1 sh "$script" pre
 test "$(cat "$destination")" = existing
-test "$(cat "$orphan")" = repaired
+test ! -e "$orphan"
+receipt="$RECOVER_PRE_MNT/recover/pending/20261206/${orphan##*/}.recover-state"
+test "$(cat "${receipt%.recover-state}.recovering")" = repaired
 rm "$destination"
 TEST_RECOVER=1 sh "$script" pre
 test ! -e "$orphan"
 test "$(cat "$destination")" = repaired
-receipt="$RECOVER_PRE_MNT/recover/pending/20261206/${orphan##*/}.recover-state"
 mkdir -p "${receipt%/*}"
 : > "$receipt"
 sh "$script" pre
@@ -141,4 +153,4 @@ test ! -e "$receipt"
 test ! -d "${receipt%/*}"
 test "$(cat "$destination")" = repaired
 
-echo 'PASS: mount safeguards, stalled tool descendants, truthful release status and rename collision retry.'
+echo 'PASS: mount safeguards, tool descendants, truthful release, hidden collision retry and receipt-only recovery.'

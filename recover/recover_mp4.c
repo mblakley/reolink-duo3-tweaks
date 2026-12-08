@@ -47,9 +47,11 @@
 #include <sys/mman.h> /* mmap -- the camera has ~240 MB RAM (no swap) vs ~790 MB segments */
 #include <fcntl.h>    /* open */
 #include <sys/prctl.h>
+#include <sys/file.h>
 #include <sys/stat.h> /* stat, futimens: keep the file's mtime */
 #include <sys/wait.h>
 #include <time.h>
+#include "sha256.h"
 #ifndef NO_AUDIO
 #include "aacdec.h"
 #endif
@@ -60,6 +62,7 @@
 #define AAC_SAMPLES_PER_FRAME 1024
 #define MIN_AAC_FRAME 16     /* a content-bearing 1024-sample AAC-LC frame is never this small */
 #define MAX_AAC_FRAME 768    /* spec cap: 6144 bits per SCE (768 bytes/channel) */
+#define MAX_NAL_BYTES 4000000
 /* The walk resyncs across each audio chunk (raw AAC between video chunks: about 2 s of
  * 16 kHz audio, a few KB). A resync longer than this is not audio: it is the end of the
  * data actually written, followed by whatever the card's free space held before (old
@@ -67,28 +70,31 @@
 #define MAX_RESYNC (256*1024)
 
 static uint8_t *D; static long DLEN;
-static uint32_t rd32_r(uint8_t*b,long p){return ((uint32_t)b[p]<<24)|((uint32_t)b[p+1]<<16)|((uint32_t)b[p+2]<<8)|b[p+3];}
+static uint32_t rd32_r(const uint8_t*b,long p){return ((uint32_t)b[p]<<24)|((uint32_t)b[p+1]<<16)|((uint32_t)b[p+2]<<8)|b[p+3];}
 static uint32_t rd32(long p){return rd32_r(D,p);}
 static uint16_t rd16_r(uint8_t*b,long p){return (b[p]<<8)|b[p+1];}
 
 /* HEVC NAL helpers (functions, not macros, to avoid name-collision bugs) */
 static long g_md1; static long g_resync_stop=-1;
+static int base_layer_nal_type(uint8_t first){
+    return (first&0x81) ? -1 : (first>>1)&0x3f;
+}
+static int hevc_nal_type(const uint8_t *header){
+    /* Reject forbidden_zero_bit, nonzero layer ID and zero temporal_id_plus1. */
+    if((header[1]&0xf8) || !(header[1]&7)) return -1;
+    return base_layer_nal_type(header[0]);
+}
 static int nal_header(long p){
     if(p+6>g_md1) return -1;
-    uint8_t h=D[p+4];
-    uint8_t h2=D[p+5];
-    /* Raw AAC can resemble length-prefixed HEVC. The Duo 3's recording has one
-     * base layer: reject forbidden_zero_bit, nonzero layer ID and zero
-     * nuh_temporal_id_plus1 (the low three bits of the second byte). */
-    if((h&0x81) || (h2&0xf8) || !(h2&7)) return -1;
-    int t=(h>>1)&0x3f;
+    /* Raw AAC can resemble length-prefixed HEVC. Check this camera's base layer. */
+    int t=hevc_nal_type(D+p+4);
     return t<=40 ? t : -1;
 }
 static int valid_nal(long p, long *len){          /* returns NAL type, or -1 */
     int t=nal_header(p);
     if(t<0) return -1;
     long l=rd32(p);
-    if(l<8||l>4000000||p+4+l>g_md1) return -1;
+    if(l<8||l>MAX_NAL_BYTES||p+4+l>g_md1) return -1;
     *len=l; return t;
 }
 static int starts_au(long p, int t){
@@ -98,14 +104,23 @@ static int starts_au(long p, int t){
     if(t<=31) return (D[p+6]&0x80)!=0;
     return t==32 || t==33 || t==34 || t==35 || t==39;
 }
-static int truncated_continuation(long p){
-    int t=nal_header(p);
-    if(t<0 || t>31) return 0;
+static int truncated_continuation(long p,int indexed){
+    long remaining=g_md1-p;
+    if(remaining<4){
+        if(indexed) return 0;
+        /* At orphan EOF, the current picture may still need another slice.
+         * Only rule that out if surviving bytes cannot prefix a NAL length. */
+        uint32_t minimum=0;
+        for(long i=0;i<remaining;i++) minimum|=(uint32_t)D[p+i]<<(24-8*i);
+        return minimum<=MAX_NAL_BYTES;
+    }
     long l=rd32(p);
-    if(l<8 || l>4000000 || p+4+l<=g_md1) return 0;
-    /* The visible length and header can describe a continuation even if power
-     * cut before the first-slice bit. Discard the ambiguous final picture. */
-    return p+6==g_md1 || !starts_au(p,t);
+    if(l<8 || l>MAX_NAL_BYTES || l<=remaining-4) return 0;
+    /* A plausible length alone can be the start of a lost continuation.
+     * Use whatever header bytes survived before keeping the final picture. */
+    if(remaining==4) return 1;
+    int t=remaining==5 ? base_layer_nal_type(D[p+4]) : nal_header(p);
+    return t>=0 && t<=31 && (remaining<=6 || !starts_au(p,t));
 }
 static int chain(long q,int need){                /* valid access-unit start and >=need chained NALs */
     long l;
@@ -196,16 +211,68 @@ static long g_off[MAXGAP]; static long g_len[MAXGAP];
 static long a_off[MAXSAMP]; static uint32_t a_sz[MAXSAMP];
 static long ac_off[MAXGAP]; static uint32_t ac_n[MAXGAP];
 
-/* Keep transaction-owned files outside the recorder's namespace while writing.
- * The boot caller provides a prefix under its recovery directory on the card. */
-#define RECOVERY_MAGIC UINT64_C(0x5245434d50343032)
+/* The receipt keeps the original scan's exact index. Resuming never parses
+ * the shortened media again, nor needs the original reference to be present. */
+#define RECOVERY_MAGIC UINT64_C(0x5245434d50343033)
+#define MAX_RECOVERY_INDEX (16*1024*1024)
 struct recovery_state {
     uint64_t magic;
     int64_t atime_sec, atime_nsec, mtime_sec, mtime_nsec;
-    int64_t mdat, header, data_end, hole, hole_size;
+    int64_t mdat, header, data_end, moov_at, moov_size;
     uint32_t seconds;
-    uint8_t tail[32];
+    uint8_t digest[32];
 };
+
+struct recovery_piece {
+    long at, size;
+    const uint8_t *bytes;
+};
+
+static int recovery_pieces(const struct recovery_state *s,const uint8_t *moov,
+        struct recovery_piece pieces[3],uint8_t mdat_size[8],uint8_t skip[8]){
+    if(s->mdat<8 || (s->header!=8 && s->header!=16) || s->data_end<=s->mdat ||
+       s->data_end-s->mdat<=s->header || s->moov_size<8 || s->moov_size>MAX_RECOVERY_INDEX ||
+       s->moov_at<8 || s->moov_at>INT64_MAX-s->moov_size ||
+       rd32_r(moov,0)!=s->moov_size || memcmp(moov+4,"moov",4)) return 0;
+    uint64_t mdat_len=s->data_end-s->mdat;
+    if(s->header==8 && mdat_len>UINT32_MAX) return 0;
+    int sz=s->header==8?4:8;
+    for(int i=0;i<sz;i++) mdat_size[i]=(uint8_t)(mdat_len>>(8*(sz-1-i)));
+    struct recovery_piece mdat={s->mdat+(s->header==16?8:0),sz,mdat_size};
+    struct recovery_piece index={s->moov_at,s->moov_size,moov};
+    if(s->moov_at==s->data_end){
+        pieces[0]=mdat; pieces[1]=index; return 2;
+    }
+    long skip_start=s->moov_at+s->moov_size;
+    if(skip_start>s->mdat) return 0;
+    pieces[0]=index;
+    if(skip_start==s->mdat){ pieces[1]=mdat; return 2; }
+    uint64_t skip_size=s->mdat-skip_start;
+    if(skip_size<8 || skip_size>UINT32_MAX) return 0;
+    for(int i=0;i<4;i++) skip[i]=(uint8_t)(skip_size>>(8*(3-i)));
+    memcpy(skip+4,"skip",4);
+    pieces[1]=(struct recovery_piece){skip_start,8,skip};
+    pieces[2]=mdat;
+    return 3;
+}
+
+static long recovery_size(const struct recovery_state *s){
+    return s->moov_at==s->data_end?s->data_end+s->moov_size:s->data_end;
+}
+
+static void recovery_digest(const uint8_t *b,long size,
+        const struct recovery_piece *pieces,int count,uint8_t digest[32]){
+    struct sha256 hash=sha256_start();
+    long pos=0;
+    for(int i=0;i<count;i++){
+        const struct recovery_piece *piece=&pieces[i];
+        if(piece->at>pos) sha256_feed(&hash,b+pos,(size_t)(piece->at-pos));
+        sha256_feed(&hash,piece->bytes,(size_t)piece->size);
+        pos=piece->at+piece->size;
+    }
+    if(size>pos) sha256_feed(&hash,b+pos,(size_t)(size-pos));
+    sha256_end(&hash,digest);
+}
 
 static int write_at(int fd,const void *data,size_t size,off_t at){
     const uint8_t *p=data;
@@ -218,12 +285,13 @@ static int write_at(int fd,const void *data,size_t size,off_t at){
     return 0;
 }
 
-static int save_recovery(const char *path,const struct recovery_state *state){
+static int save_recovery(const char *path,const struct recovery_state *state,const uint8_t *moov){
     char *temp;
     if(asprintf(&temp,"%s.tmp.XXXXXX",path)<0){ errno=ENOMEM; return -1; }
     int fd=mkstemp(temp);
     if(fd<0){ free(temp); return -1; }
-    int ok=write_at(fd,state,sizeof(*state),0)==0 && fsync(fd)==0
+    int ok=write_at(fd,state,sizeof(*state),0)==0 &&
+        write_at(fd,moov,(size_t)state->moov_size,sizeof(*state))==0 && fsync(fd)==0
         && renameat2(AT_FDCWD,temp,AT_FDCWD,path,RENAME_NOREPLACE)==0 && syncfs(fd)==0;
     if(close(fd)<0) ok=0;
     if(!ok) unlink(temp);
@@ -231,86 +299,296 @@ static int save_recovery(const char *path,const struct recovery_state *state){
     return ok ? 0 : -1;
 }
 
-static int read_recovery(const char *path,struct recovery_state *state){
+static int read_recovery(const char *path,struct recovery_state *state,uint8_t **moov){
     int fd=open(path,O_RDONLY|O_NOFOLLOW);
     if(fd<0) return errno==ENOENT ? 0 : -1;
     struct stat st;
-    int ok=fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_size==sizeof(*state)
-        && read(fd,state,sizeof(*state))==sizeof(*state) && state->magic==RECOVERY_MAGIC;
+    int ok=fstat(fd,&st)==0 && S_ISREG(st.st_mode)
+        && read(fd,state,sizeof(*state))==sizeof(*state) && state->magic==RECOVERY_MAGIC
+        && state->moov_size>=8 && state->moov_size<=MAX_RECOVERY_INDEX
+        && st.st_size==(off_t)sizeof(*state)+state->moov_size;
+    if(ok){
+        *moov=malloc((size_t)state->moov_size);
+        ok=*moov && read(fd,*moov,(size_t)state->moov_size)==state->moov_size;
+    }
     close(fd);
     if(!ok){ errno=EINVAL; return -1; }
     return 1;
 }
 
-static int finish_recovery(int fd,const char *staged,const char *dest,
-        const struct recovery_state *state){
-    struct timespec ts[2]={{state->atime_sec,state->atime_nsec},
-                           {state->mtime_sec,state->mtime_nsec}};
-    /* Reintroduce the .mp4 name only after the complete index and old mtime
-     * are durable. A killed worker leaves the staged file for the next boot. */
-    if(futimens(fd,ts)<0 || fsync(fd)<0) return -1;
-    if(renameat2(AT_FDCWD,staged,AT_FDCWD,dest,RENAME_NOREPLACE)<0) return -1;
-    return syncfs(fd);
+static char *recovery_name(const char *source,uint32_t duration,int managed){
+    if(!managed) return strdup(source);
+    const char *base=strrchr(source,'/');
+    base=base?base+1:source;
+    const char *f1=strchr(base,'_');
+    const char *f2=f1?strchr(f1+1,'_'):NULL;
+    const char *start=f2?f2+1:NULL;
+    const char *end=start?strchr(start,'_'):NULL;
+    const char *suffix=end?strchr(end+1,'_'):NULL;
+    size_t len=suffix?strlen(suffix):0;
+    if(!suffix || end-start!=6 || suffix-end!=7 || len<6 || strcmp(suffix+len-4,".mp4") ||
+       strspn(start,"0123456789")!=6 || strspn(end+1,"0123456789")!=6) return NULL;
+    int hour=(start[0]-'0')*10+start[1]-'0';
+    int min=(start[2]-'0')*10+start[3]-'0';
+    int sec=(start[4]-'0')*10+start[5]-'0';
+    if(hour>=24 || min>=60 || sec>=60) return NULL;
+    unsigned time=(unsigned)(((uint64_t)hour*3600+min*60+sec+duration)%86400);
+    char *dest;
+    if(asprintf(&dest,"%.*s%02u%02u%02u%s",(int)(end-source)+1,source,
+            time/3600,(time/60)%60,time%60,suffix)<0) return NULL;
+    return dest;
 }
 
-static int announce_recovery(const char *state_path,int keep_state,uint32_t seconds){
-    if(!keep_state && unlink(state_path)<0){perror("remove completed recovery state");return 1;}
-    printf("RECOVERED_DURATION_SEC=%u\n",seconds);
+static int matches_recovery(int fd,long size,const struct recovery_state *state,
+        const struct recovery_piece *pieces,int count){
+    if(size<state->data_end || (!count && size!=recovery_size(state))) return 0;
+    uint8_t *b=mmap(NULL,(size_t)size,PROT_READ,MAP_PRIVATE,fd,0);
+    if(b==MAP_FAILED) return 0;
+    uint8_t digest[32];
+    recovery_digest(b,recovery_size(state),pieces,count,digest);
+    munmap(b,(size_t)size);
+    return !memcmp(digest,state->digest,sizeof(digest));
+}
+
+static int record_complete(int fd,const char *dest,const char *state_path,uint32_t seconds){
+    if(syncfs(fd)<0 || unlink(state_path)<0 || close(fd)<0){
+        perror("persist final name and retire recovery state");return 1;
+    }
+    printf("RECOVERED_DURATION_SEC=%u\nRECOVERED_PATH=%s\n",seconds,dest);
     return 0;
 }
 
-static int state_matches_file(const struct recovery_state *state,int fd,const struct stat *st){
-    uint8_t tail[sizeof(state->tail)];
-    return S_ISREG(st->st_mode) && state->mdat>=0 && state->data_end<=st->st_size
-        && state->data_end>(int64_t)sizeof(tail) && state->mdat<state->data_end-(int64_t)sizeof(tail)
-        && pread(fd,tail,sizeof(tail),state->data_end-sizeof(tail))==sizeof(tail)
-        && !memcmp(tail,state->tail,sizeof(tail));
-}
+static int apply_recovery(const char *source,const char *staged,const char *dest,
+        const char *state_path,const struct recovery_state *s,const uint8_t *moov,
+        const struct stat *original){
+    struct recovery_piece pieces[3];
+    uint8_t mdat_len[8],skip[8];
+    int count=recovery_pieces(s,moov,pieces,mdat_len,skip);
+    if(!count){fprintf(stderr,"invalid recorded index plan\n");return 1;}
 
-static int commit_recovered_name(const char *from,const char *to,const char *state_path){
-    struct recovery_state state;
-    if(read_recovery(state_path,&state)!=1){fprintf(stderr,"no completed recovery state\n");return 1;}
-    int fd=open(from,O_RDONLY|O_NOFOLLOW);
-    int rename_done=fd<0 && errno==ENOENT;
-    if(rename_done) fd=open(to,O_RDONLY|O_NOFOLLOW);
-    if(fd<0){perror("open recovered recording");return 1;}
+    int fd=open(staged,O_RDWR|O_NOFOLLOW);
+    int already_staged=fd>=0,already_published=0;
+    if(fd<0 && errno==ENOENT){
+        fd=open(source,O_RDWR|O_NOFOLLOW);
+        if(fd<0 && errno==ENOENT){
+            fd=open(dest,O_RDONLY|O_NOFOLLOW);
+            already_published=fd>=0;
+        }
+    }
+    if(fd<0 || flock(fd,LOCK_EX|LOCK_NB)<0){perror("open pending recording exclusively");return 1;}
     struct stat st;
-    if(fstat(fd,&st)<0 || !state_matches_file(&state,fd,&st) ||
-       st.st_mtim.tv_sec!=state.mtime_sec || st.st_mtim.tv_nsec!=state.mtime_nsec){
-        fprintf(stderr,"filename recovery state does not match recording\n");return 1;
+    if(fstat(fd,&st)<0 || !S_ISREG(st.st_mode)){
+        fprintf(stderr,"pending recording is not a regular file\n");return 1;
     }
-    if((!rename_done && renameat2(AT_FDCWD,from,AT_FDCWD,to,RENAME_NOREPLACE)<0) || syncfs(fd)<0){
-        perror("commit recovered filename");return 1;
+    if(!original && !already_staged && (already_published || !strcmp(source,dest)) &&
+       st.st_mtim.tv_sec==s->mtime_sec && st.st_mtim.tv_nsec==s->mtime_nsec &&
+       matches_recovery(fd,st.st_size,s,NULL,0))
+        return record_complete(fd,dest,state_path,s->seconds);
+    if(already_published || (original && (already_staged || st.st_dev!=original->st_dev ||
+       st.st_ino!=original->st_ino || st.st_size!=original->st_size ||
+       st.st_ctim.tv_sec!=original->st_ctim.tv_sec || st.st_ctim.tv_nsec!=original->st_ctim.tv_nsec)) ||
+       (!original && !matches_recovery(fd,st.st_size,s,pieces,count))){
+        fprintf(stderr,"recovery receipt does not match recording bytes\n");return 1;
     }
-    /* Keep the retry record until the name itself is durable on the card. */
-    if(unlink(state_path)<0 || close(fd)<0){perror("retire recovered filename state");return 1;}
-    return 0;
-}
 
-static int valid_index(uint8_t *b,long size){
-    long sz,hdr,movsz,movhdr;
-    long moov=box_in(b,0,size,"moov",&movsz,&movhdr);
-    long mdat=box_in(b,0,size,"mdat",&sz,&hdr);
-    if(moov<0 || mdat<0 || sz>size-mdat) return 0;
-    long end=moov+movsz;
-    long mvhd=box_find(b,moov+movhdr,end,"mvhd",&sz,&hdr);
-    if(mvhd<0 || sz<hdr+20) return 0;
-    for(int i=0;;i++){
-        long trsz,trhdr;
-        long tr=box_nth(b,moov+movhdr,end,"trak",i,&trsz,&trhdr);
-        if(tr<0) return 0;
-        char type[5];
-        if(trhdr!=8 || trak_hdlr(b,tr,trsz,type)<0 || strcmp(type,"vide")) continue;
-        long end_tr=tr+trsz;
-        return box_find(b,tr+8,end_tr,"stsd",&sz,&hdr)>=0 && sz>=hdr+8
-            && box_find(b,tr+8,end_tr,"stsz",&sz,&hdr)>=0 && sz>=hdr+12
-            && box_find(b,tr+8,end_tr,"stts",&sz,&hdr)>=0 && sz>=hdr+8;
+    if((!already_staged && renameat2(AT_FDCWD,source,AT_FDCWD,staged,RENAME_NOREPLACE)<0) || syncfs(fd)<0){
+        perror("persist staged pathname");return 1;
     }
+    for(int i=0;i<count;i++){
+        if(write_at(fd,pieces[i].bytes,(size_t)pieces[i].size,pieces[i].at)<0){
+            perror("write staged index");return 1;
+        }
+    }
+    struct timespec ts[2]={{s->atime_sec,s->atime_nsec},{s->mtime_sec,s->mtime_nsec}};
+    if(ftruncate(fd,recovery_size(s))<0 || fsync(fd)<0 || futimens(fd,ts)<0 || fsync(fd)<0){
+        perror("persist staged index and timestamps");return 1;
+    }
+    if(renameat2(AT_FDCWD,staged,AT_FDCWD,dest,RENAME_NOREPLACE)<0){
+        perror("publish corrected name; recording retained outside scan");return 1;
+    }
+    return record_complete(fd,dest,state_path,s->seconds);
 }
 
 static int timing_box(uint8_t *b,long off,long size,long v0_size,long v1_size){
     if(off<0 || size<9 || rd32_r(b,off)==1) return 0;
     return (b[off+8]==0 && size>=v0_size) || (b[off+8]==1 && size>=v1_size);
+}
+
+static long child_body(uint8_t *b,long start,long end,const char *name,long *body_end){
+    long size,header;
+    if(start<0) return -1;
+    long pos=box_in(b,start,end,name,&size,&header);
+    if(pos<0) return -1;
+    *body_end=pos+size;
+    return pos+header;
+}
+
+static int count_table(uint8_t *b,long start,long end,const char *name,
+        long width,long *entries,uint32_t *count){
+    long limit;
+    long body=child_body(b,start,end,name,&limit);
+    if(body<0 || limit-body<8 || b[body]!=0) return 0;
+    *count=rd32_r(b,body+4);
+    *entries=body+8;
+    return *count && (uint64_t)*count*width==(uint64_t)(limit-*entries);
+}
+
+static int hevc_id(const uint8_t *bytes,unsigned bits,unsigned *next,unsigned limit){
+    unsigned zeros=0;
+    for(;;){
+        if(*next>=bits) return 0;
+        unsigned pos=(*next)++;
+        if(bytes[pos/8] & (0x80u>>(pos%8))) break;
+        if(++zeros>6) return 0;
+    }
+    if(zeros>bits-*next) return 0;
+    unsigned code=1;
+    for(unsigned i=0;i<zeros;i++){
+        unsigned pos=(*next)++;
+        code=(code<<1) | ((bytes[pos/8]>>(7-pos%8))&1);
+    }
+    return code-1<=limit;
+}
+
+static int pps_prefix(const uint8_t *nal,unsigned len){
+    if(len<4 || !nal[len-1]) return 0;
+    unsigned syntax_bits=(len-2)*8-1;
+    for(unsigned last=nal[len-1]; !(last&1); last>>=1) syntax_bits--;
+    /* The two H.265 IDs occupy at most 22 bits. The first byte contains
+     * the first code's delimiter, so no emulation-prevention byte is in the IDs. */
+    unsigned next=0;
+    return hevc_id(nal+2,syntax_bits,&next,63) && hevc_id(nal+2,syntax_bits,&next,15)
+        && syntax_bits-next>=7;
+}
+
+static int hevc_description(uint8_t *b,long entry,long end){
+    if(end-entry<78) return 0;
+    long limit;
+    long pos=child_body(b,entry+78,end,"hvcC",&limit);
+    if(pos<0 || limit-pos<23 || b[pos]!=1 || (b[pos+21]&3)!=3) return 0;
+    unsigned arrays=b[pos+22];
+    pos+=23;
+    unsigned required=0;
+    for(unsigned i=0;i<arrays;i++){
+        if(limit-pos<3) return 0;
+        unsigned type=b[pos]&63, count=rd16_r(b,pos+1);
+        pos+=3;
+        if(count && (type==33 || type==34)) required|=1u<<(type-33);
+        for(unsigned j=0;j<count;j++){
+            if(limit-pos<2) return 0;
+            unsigned len=rd16_r(b,pos);
+            pos+=2;
+            if(len<2 || len>limit-pos || hevc_nal_type(b+pos)!=(int)type) return 0;
+            if(type==34 && !pps_prefix(b+pos,len)) return 0;
+            pos+=len;
+        }
+    }
+    return required==3 && pos==limit;
+}
+
+static int track_description(uint8_t *b,long start,long end,int video){
+    long lim,size,header;
+    long p=child_body(b,start,end,"stsd",&lim);
+    /* The recovered stsc refers to the sole camera sample description. */
+    if(p<0 || lim-p<8 || b[p] || rd32_r(b,p+4)!=1) return 0;
+    p+=8;
+    if(!box_layout(b,p,lim,0,&size,&header) || p+size!=lim || header!=8) return 0;
+    if(video)
+        return (!memcmp(b+p+4,"hvc1",4) || !memcmp(b+p+4,"hev1",4))
+            && hevc_description(b,p+header,lim);
+    if(memcmp(b+p+4,"mp4a",4) || size<36 || rd16_r(b,p+16)!=0) return 0;
+    long esds_end;
+    long esds=child_body(b,p+36,lim,"esds",&esds_end);
+    return esds>=0 && esds_end-esds>4;
+}
+
+static int track_index(uint8_t *b,long tr,long end,int video,long media_start,long media_end){
+    long lim=0,media_info_end=0,stbl_end;
+    long mdia=child_body(b,tr,end,"mdia",&lim);
+    long minf=child_body(b,mdia,lim,"minf",&media_info_end);
+    long info=child_body(b,minf,media_info_end,video?"vmhd":"smhd",&lim);
+    if(info<0 || lim-info<(video?12:8)) return 0;
+    long data=child_body(b,minf,media_info_end,"dinf",&lim);
+    long entry=child_body(b,data,lim,"dref",&lim);
+    if(entry<0 || lim-entry<16 || !rd32_r(b,entry+4)) return 0;
+    long stbl=child_body(b,minf,media_info_end,"stbl",&stbl_end);
+    if(stbl<0 || !track_description(b,stbl,stbl_end,video)) return 0;
+    long sizes=child_body(b,stbl,stbl_end,"stsz",&lim);
+    if(sizes<0 || lim-sizes<12 || b[sizes]) return 0;
+    uint32_t uniform=rd32_r(b,sizes+4), samples=rd32_r(b,sizes+8);
+    sizes+=12;
+    if(!samples || (uniform?0:(uint64_t)samples*4)!=(uint64_t)(lim-sizes)) return 0;
+
+    long time,layout,chunks;
+    uint32_t timings,layouts,chunk_count;
+    if(!count_table(b,stbl,stbl_end,"stts",8,&time,&timings) ||
+       !count_table(b,stbl,stbl_end,"stsc",12,&layout,&layouts)) return 0;
+    uint64_t timed=0;
+    for(uint32_t i=0;i<timings;i++,time+=8){
+        uint32_t n=rd32_r(b,time);
+        if(!n || !rd32_r(b,time+4) || (timed+=n)>samples) return 0;
+    }
+    if(timed!=samples) return 0;
+    int width=4;
+    if(!count_table(b,stbl,stbl_end,"stco",width,&chunks,&chunk_count)){
+        if(child_body(b,stbl,stbl_end,"stco",&lim)>=0) return 0;
+        width=8;
+        if(!count_table(b,stbl,stbl_end,"co64",width,&chunks,&chunk_count)) return 0;
+    }
+
+    uint32_t sample=0,per_chunk=0,last_first=0;
+    uint64_t prev_end=media_start;
+    for(uint64_t i=1;i<=chunk_count;i++,chunks+=width){
+        if(layouts && rd32_r(b,layout)==i){
+            last_first=(uint32_t)i;
+            per_chunk=rd32_r(b,layout+4);
+            if(!per_chunk || rd32_r(b,layout+8)!=1) return 0;
+            layout+=12;
+            layouts--;
+        }
+        if(!per_chunk || per_chunk>samples-sample || (layouts && rd32_r(b,layout)<=last_first)) return 0;
+        uint64_t offset=rd32_r(b,chunks);
+        if(width==8) offset=offset<<32 | rd32_r(b,chunks+4);
+        if(offset<prev_end || offset>=(uint64_t)media_end) return 0;
+        uint64_t bytes=(uint64_t)per_chunk*uniform;
+        if(!uniform){
+            for(uint32_t j=0;j<per_chunk;j++){
+                uint32_t n=rd32_r(b,sizes+(long)(sample+j)*4);
+                if(!n) return 0;
+                bytes+=n;
+            }
+        }
+        if(bytes>(uint64_t)media_end-offset) return 0;
+        prev_end=offset+bytes;
+        sample+=per_chunk;
+    }
+    return !layouts && sample==samples;
+}
+
+static int valid_index(uint8_t *b,long size){
+    long mdat_size,mdat_header,movsz,movhdr;
+    long moov=box_in(b,0,size,"moov",&movsz,&movhdr);
+    long mdat=box_in(b,0,size,"mdat",&mdat_size,&mdat_header);
+    if(moov<0 || mdat<0 || mdat_size>size-mdat) return 0;
+    long end=moov+movsz,sz=0,hdr;
+    long mvhd=box_in(b,moov+movhdr,end,"mvhd",&sz,&hdr);
+    if(!timing_box(b,mvhd,sz,108,120)) return 0;
+    int found_video=0;
+    for(int i=0;;i++){
+        long trsz,trhdr;
+        long tr=box_nth(b,moov+movhdr,end,"trak",i,&trsz,&trhdr);
+        if(tr<0) return found_video;
+        char type[5];
+        if(trhdr!=8 || trak_hdlr(b,tr,trsz,type)<0) return 0;
+        int video=!strcmp(type,"vide");
+        if(!video && strcmp(type,"soun")) continue;
+        long tkhd=box_in(b,tr+8,tr+trsz,"tkhd",&sz,&hdr);
+        if(!timing_box(b,tkhd,sz,92,104)) return 0;
+        long mdhd=box_find(b,tr+8,tr+trsz,"mdhd",&sz,&hdr);
+        if(!timing_box(b,mdhd,sz,32,44) ||
+           !track_index(b,tr+8,tr+trsz,video,mdat+mdat_header,mdat+mdat_size)) return 0;
+        found_video|=video;
+    }
 }
 
 /* BusyBox on this camera has neither timeout nor setsid. Claim the entire
@@ -331,36 +609,33 @@ static int run_watchdog(const char *limit,char **command){
     }
     /* Both sides set it, so timeout cannot race an ungrouped launcher. */
     setpgid(child,child);
-    int status;
+    int result=125,stop_code=0;
     for(;;){
-        pid_t done=waitpid(child,&status,WNOHANG);
-        if(done==child) return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
-        if(done<0 && errno!=EINTR) return 125;
+        siginfo_t exit={0};
+        /* Leave the leader unreaped until its process group has been signalled. */
+        if(waitid(P_PID,child,&exit,WEXITED|WNOHANG|WNOWAIT)<0 && errno!=EINTR){ stop_code=125; break; }
+        if(exit.si_pid==child) break;
         if(clock_gettime(CLOCK_MONOTONIC,&now)<0 || now.tv_sec-start.tv_sec>seconds ||
-           (now.tv_sec-start.tv_sec==seconds && now.tv_nsec>=start.tv_nsec)) break;
+           (now.tv_sec-start.tv_sec==seconds && now.tv_nsec>=start.tv_nsec)){ stop_code=124; break; }
         nanosleep(&pause,NULL);
     }
     kill(-child,SIGKILL);
     kill(child,SIGKILL); /* safe while the parent still owns the unreaped child */
-    int reaped=0;
     for(int i=0;i<20;i++){
         pid_t done;
-        while((done=waitpid(-child,&status,WNOHANG))>0){ if(done==child) reaped=1; }
-        if(reaped && kill(-child,0)<0 && errno==ESRCH) return 124;
+        int status;
+        while((done=waitpid(-1,&status,WNOHANG))>0){
+            if(done==child) result=WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
+        }
+        if(done<0 && errno==ECHILD) return stop_code?stop_code:result;
         nanosleep(&pause,NULL);
     }
-    fprintf(stderr,"worker group still present after timeout; filesystem release unverified\n");
+    fprintf(stderr,"worker descendants still present; filesystem release unverified\n");
     return 125;
 }
 
 int main(int argc,char**argv){
     if(argc>=4 && !strcmp(argv[1],"--watch-worker")) return run_watchdog(argv[2],argv+3);
-    if(argc==5 && !strcmp(argv[1],"--commit-name")) return commit_recovered_name(argv[2],argv[3],argv[4]);
-    if(argc==3 && !strcmp(argv[1],"--pending-duration")){
-        struct recovery_state pending;
-        if(read_recovery(argv[2],&pending)!=1) return 1;
-        return announce_recovery(argv[2],1,pending.seconds);
-    }
     int probe=0,index_only=0;
     const char *prefix=NULL;
     if(argc>1 && !strcmp(argv[1],"--probe")){ probe=1; argv++; argc--; }
@@ -372,32 +647,33 @@ int main(int argc,char**argv){
         return 1;
     }
     int g_dbg = getenv("REC_DEBUG")!=NULL;
-    int keep_state=prefix!=NULL;
+    int managed=prefix!=NULL;
     if(!prefix) prefix=argv[1];
     char *staged=NULL,*state_path=NULL;
-    struct recovery_state state={0};
-    int pending=0,use_stage=0;
     if(!probe && !index_only){
         if(asprintf(&staged,"%s.recovering",prefix)<0 ||
            asprintf(&state_path,"%s.recover-state",prefix)<0){perror("recovery paths");return 1;}
-        pending=read_recovery(state_path,&state);
-        if(pending<0){perror("read recovery state");return 1;}
+        struct recovery_state pending;
+        uint8_t *moov=NULL;
+        int found=read_recovery(state_path,&pending,&moov);
+        if(found<0){perror("read recovery state");return 1;}
+        if(found){
+            char *target=recovery_name(argv[1],pending.seconds,managed);
+            if(!target){fprintf(stderr,"cannot derive final recording name\n");return 1;}
+            return apply_recovery(argv[1],staged,target,state_path,&pending,moov,NULL);
+        }
         struct stat entry;
-        use_stage=lstat(staged,&entry)==0;
-        if(use_stage && (!pending || lstat(argv[1],&entry)==0)){
-            fprintf(stderr,"recovery staging conflict; both paths left alone\n");return 1;
+        if(lstat(staged,&entry)==0 || errno!=ENOENT){
+            fprintf(stderr,"stage exists without a valid recovery receipt\n");return 1;
         }
     }
     /* mmap the orphan (demand-paged). Segments are ~790 MB but the camera has
      * ~240 MB RAM and no swap, so malloc+fread would OOM; mmap keeps only the
      * pages the NAL walk touches resident (clean, file-backed, reclaimable). */
-    int fd=open(use_stage?staged:argv[1],O_RDONLY|O_NOFOLLOW); if(fd<0){perror("orphan");return 1;}
+    int fd=open(argv[1],O_RDONLY|O_NOFOLLOW); if(fd<0){perror("orphan");return 1;}
     struct stat st0;
     if(fstat(fd,&st0)<0 || !S_ISREG(st0.st_mode) || st0.st_size<8){
         fprintf(stderr,"invalid recording input\n");close(fd);return 3;
-    }
-    if(pending && !state_matches_file(&state,fd,&st0)){
-        fprintf(stderr,"recovery state does not match recording data\n");close(fd);return 1;
     }
     DLEN=st0.st_size;
     D=mmap(NULL,(size_t)DLEN,PROT_READ,MAP_PRIVATE,fd,0); close(fd);
@@ -406,41 +682,27 @@ int main(int argc,char**argv){
     long bsz,bhdr;
     int has_moov=valid_index(D,DLEN);
     if(index_only) return has_moov?2:3;
-    if(pending && has_moov){
-        if(use_stage){
-            fd=open(staged,O_RDWR|O_NOFOLLOW);
-            if(fd<0 || finish_recovery(fd,staged,argv[1],&state)<0){perror("publish completed recovery");return 1;}
-            if(close(fd)<0){perror("close completed recovery");return 1;}
-        }
-        return announce_recovery(state_path,keep_state,state.seconds);
-    }
     if(has_moov && !probe){ fprintf(stderr,"already has moov; skip\n"); return 2; }
-    if(pending && (state.mdat<0 || state.mdat>DLEN-8 ||
-       (state.header!=8 && state.header!=16) || state.data_end<state.mdat+state.header ||
-       state.data_end>DLEN || state.hole_size<0 || state.hole_size>state.mdat ||
-       (state.hole!=-1 && (state.hole<=0 || state.hole!=state.mdat-state.hole_size)))){
-        fprintf(stderr,"recovery state does not match recording bounds\n");return 1;
+    if(!probe && box_in(D,0,DLEN,"moov",&bsz,&bhdr)>=0){
+        fprintf(stderr,"existing index is incomplete; left unchanged\n");return 3;
     }
-    long mdat;
-    if(pending){ mdat=state.mdat; bhdr=state.header; bsz=state.data_end-mdat; }
-    else mdat=box_in(D,0,DLEN,"mdat",&bsz,&bhdr);
+    long mdat=box_in(D,0,DLEN,"mdat",&bsz,&bhdr);
     if(mdat<0){ fprintf(stderr,"PROBE size=%ld moov=%d mdat=none\n",DLEN,has_moov); fprintf(stderr,"no mdat\n"); return 3; }   /* unrecoverable */
     long mdat_declared=bsz;
     long md0=mdat+bhdr, md1=bsz<=DLEN-mdat?mdat+bsz:DLEN;
     /* Without a moov the declared mdat size is not a record of what was written (it can be
      * a placeholder), so walk to the end of the file; the walk itself finds where the
      * frame data stops. */
-    if(!has_moov && !pending) md1=DLEN;
+    if(!has_moov) md1=DLEN;
     /* the front hole: ftyp, then skip/free boxes (a repair stopped mid-write leaves a
      * 'free' box in front of the 'skip'), then the mdat */
     long hole=-1, hole_sz=0;
-    if(pending){ hole=state.hole; hole_sz=state.hole_size; }
-    else { long fsz,fhd; long ft=box_in(D,0,DLEN,"ftyp",&fsz,&fhd);
-      if(ft==0 && fsz>=8 && fsz+8<=mdat){ long h=fsz;
+    long fsz,fhd; long ft=box_in(D,0,DLEN,"ftyp",&fsz,&fhd);
+    if(ft==0 && fsz>=8 && fsz+8<=mdat){ long h=fsz;
         while(h+8<=mdat){ long hs=rd32(h);
           if(hs<8 || (memcmp(D+h+4,"skip",4) && memcmp(D+h+4,"free",4))) break;
           h+=hs; }
-        if(h==mdat){ hole=fsz; hole_sz=mdat-fsz; } } }
+        if(h==mdat){ hole=fsz; hole_sz=mdat-fsz; } }
     g_md1=md1;
 
     /* ---- conservative video walk (records audio gaps as a side effect) ---- */
@@ -458,7 +720,7 @@ int main(int argc,char**argv){
             }
             /* A power cut may leave the first slice intact and truncate the
              * next slice of the same picture. Do not index that partial frame. */
-            if(truncated_continuation(p)) break;
+            if(truncated_continuation(p,has_moov)) break;
             if(cur_coff<0){ cur_coff=au_off; cur_cn=0; }
             if(N<MAXSAMP){ s_off[N]=au_off; s_sz[N]=au_sz; s_key[N]=is_key; N++; cur_cn++; }
             if(!chain(p,2)){ if(NC<MAXSAMP){ c_off[NC]=cur_coff; c_n[NC]=cur_cn; NC++; } cur_coff=-1; }
@@ -689,55 +951,24 @@ int main(int argc,char**argv){
     long dend = vend;
     for(long i=0;i<NA;i++){ long e=a_off[i]+a_sz[i]; if(e>dend) dend=e; }
     if(dend>md1) dend=md1;
-    long mdat_content = dend - mdat;
-    if(!pending){
-        if(mdat_content<=(long)sizeof(state.tail)){
-            fprintf(stderr,"recovered media extent is too short\n");return 3;
-        }
-        state=(struct recovery_state){.magic=RECOVERY_MAGIC,
-            .atime_sec=st0.st_atim.tv_sec,.atime_nsec=st0.st_atim.tv_nsec,
-            .mtime_sec=st0.st_mtim.tv_sec,.mtime_nsec=st0.st_mtim.tv_nsec,
-            .mdat=mdat,.header=bhdr,.data_end=dend,.hole=hole,.hole_size=hole_sz,
-            .seconds=(uint32_t)(dur_media/media_ts)};
-        memcpy(state.tail,D+dend-sizeof(state.tail),sizeof(state.tail));
-        if(save_recovery(state_path,&state)<0){perror("save recovery state");return 1;}
-    }
-    munmap(D,(size_t)DLEN); D=NULL; munmap(R,(size_t)RLEN);  /* release before the in-place write */
-    if(!use_stage && renameat2(AT_FDCWD,argv[1],AT_FDCWD,staged,RENAME_NOREPLACE)<0){
-        perror("stage recording");return 1;
-    }
-    fd=open(staged,O_RDWR|O_NOFOLLOW);
-    if(fd<0){perror("open staged recording");return 1;}
-    if(syncfs(fd)<0){perror("persist staged pathname");return 1;}
-
-    /* The journal provides the original data coordinates after a second cut.
-     * Install the residual skip header before shortening the original hole,
-     * then stage the index as free until its bytes and the new extent persist. */
-    memcpy(OB+4,"free",4);
     int in_hole = hole>0 && (OL==hole_sz || OL+8<=hole_sz);
-    long moov_at = in_hole ? hole : dend;
-    if(in_hole && OL<hole_sz){
-        long rest=hole_sz-OL;
-        uint8_t sk[8]={(uint8_t)(rest>>24),(uint8_t)(rest>>16),(uint8_t)(rest>>8),(uint8_t)rest,'s','k','i','p'};
-        if(write_at(fd,sk,sizeof(sk),moov_at+OL)<0 || fsync(fd)<0){perror("persist residual skip");return 1;}
-    }
-    if(bhdr==8){
-        if((uint64_t)mdat_content>UINT32_MAX){fprintf(stderr,"mdat exceeds its 32-bit box header\n");return 1;}
-        uint8_t hb[4]={(uint8_t)(mdat_content>>24),(uint8_t)(mdat_content>>16),(uint8_t)(mdat_content>>8),(uint8_t)mdat_content};
-        if(write_at(fd,hb,sizeof(hb),mdat)<0){perror("resize mdat");return 1;}
-    } else { /* 64-bit largesize at mdat+8 (size field == 1) */
-        uint8_t hb[8]; uint64_t v=(uint64_t)mdat_content;
-        for(int i=0;i<8;i++) hb[i]=(uint8_t)(v>>(56-8*i));
-        if(write_at(fd,hb,sizeof(hb),mdat+8)<0){perror("resize extended mdat");return 1;}
-    }
-    if(write_at(fd,OB,OL,moov_at)<0 || ftruncate(fd,in_hole?dend:dend+OL)<0 || fsync(fd)<0){
-        perror("persist staged media extent and index");return 1;
-    }
-    if(write_at(fd,"moov",4,moov_at+4)<0 || finish_recovery(fd,staged,argv[1],&state)<0){
-        perror("publish staged recovery");return 1;
-    }
-    if(close(fd)<0){perror("close recovered recording");return 1;}
-    fprintf(stderr,"mdat=%ld bytes (dropped %ld bytes after the last sample); %s %ld-byte moov; recovery OK\n",
-            mdat_content,DLEN-dend,in_hole?"wrote into the front hole a":"appended a",OL);
-    return announce_recovery(state_path,keep_state,state.seconds);
+    struct recovery_state state={.magic=RECOVERY_MAGIC,
+        .atime_sec=st0.st_atim.tv_sec,.atime_nsec=st0.st_atim.tv_nsec,
+        .mtime_sec=st0.st_mtim.tv_sec,.mtime_nsec=st0.st_mtim.tv_nsec,
+        .mdat=mdat,.header=bhdr,.data_end=dend,.moov_at=in_hole?hole:dend,.moov_size=OL,
+        .seconds=(uint32_t)(dur_media/media_ts)};
+    char *target=recovery_name(argv[1],state.seconds,managed);
+    if(!target){fprintf(stderr,"cannot derive final recording name; left source unchanged\n");return 3;}
+    struct recovery_piece pieces[3];
+    uint8_t mdat_len[8],skip[8];
+    int count=recovery_pieces(&state,OB,pieces,mdat_len,skip);
+    if(!count){fprintf(stderr,"cannot store rebuilt index plan\n");return 1;}
+    recovery_digest(D,recovery_size(&state),pieces,count,state.digest);
+    if(save_recovery(state_path,&state,OB)<0){perror("save recovery state");return 1;}
+    munmap(D,(size_t)DLEN); munmap(R,(size_t)RLEN);
+    int result=apply_recovery(argv[1],staged,target,state_path,&state,OB,&st0);
+    if(!result)
+        fprintf(stderr,"mdat=%ld bytes (dropped %ld bytes after the last sample); %s %ld-byte moov; recovery OK\n",
+            dend-mdat,DLEN-dend,in_hole?"wrote into the front hole a":"appended a",OL);
+    return result;
 }
