@@ -15,7 +15,16 @@ The repair keeps complete samples from the media stream through the last confirm
 
 ## Physical trial
 
-On December 7, the designated test camera booted 4934 and reported home recording disabled. At 23:17:33 Eastern (04:17:33 UTC) the recovery hook mounted the real vfat card and inspected 88 indexed recordings. It released the card normally at 23:17:49 Eastern (04:17:49 UTC), and the recorder's later scan listed existing files. The controlled interruption and recording acceptance checks remain pending.
+On December 7, the designated test camera booted 4934 and reported home recording disabled. At 23:17:33 Eastern (04:17:33 UTC) the recovery hook mounted the real vfat card and inspected 88 indexed recordings. It released the card normally at 23:17:49 Eastern (04:17:49 UTC), and the recorder's later scan listed existing files.
+
+Two December 8 trials covered power-loss behavior and the missing-index repair:
+
+- The operator cut PoE during an open recording with home cleanup temporarily disabled. The camera's boot scan found a usable index in the interrupted file, and the stock recorder listed it after reboot. Soccer Cam downloaded both the 25.954-second interrupted clip and the 59.959-second completed control. Both decoded fully with video and audio. The main stream's last picture was stamped 09:53:07 Eastern, about 10 to 13 seconds before the observed outage and within the one-minute loss limit.
+- A separate test package placed a truncated camera recording with a known missing index on the card immediately after the pre-app mount. The recovery binary, repair logic, and recorder matched the release build. The boot log recorded the missing index, showed 80 video packets and 63 audio packets recovered, and recorded normal card release. The recorder then indexed the published clip. Soccer Cam found one repaired file and downloaded it. Its bytes matched the ARM bench result, both streams decoded fully, and every recovered packet matched the corresponding original packet.
+
+The original 4934 package was restored after both trials. Readback confirmed the mounted card, home recording disabled, and the repaired file still available.
+
+## Repeat the physical trial
 
 1. Confirm the test camera reports build 4934 after the update. Verify it starts normally and retains the expected home recording state.
 2. Start an authorized test recording. Pull power during an open main-stream file and record the time from an independent clock visible in the scene. Keep a completed neighboring clip as a control.
