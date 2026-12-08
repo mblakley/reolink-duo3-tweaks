@@ -1,61 +1,184 @@
 #!/bin/sh
 # /etc/init.d/S35_RecRecover
-# Rebuild power-cut recordings into normal, playable files at boot — BEFORE the camera's own
-# scan discards them as "Invalid". Runs the bundled reindexer, which appends a valid moov IN
-# PLACE under the original RecM09 name (mdat untouched), so the camera re-indexes the file as a
-# regular /downloadfile/ + Search video. Recovers the video track (loses <=1 GOP, ~2s at 20fps).
-# NEVER deletes a recoverable file; leaves truly-unparseable ones in place for inspection.
+# Repair the main-stream recording that was open when the power went, at the next boot.
+#
+# WHY IT RUNS BEFORE THE APP (2026-12-06). The camera's app mounts the SD card itself (it is
+# not in fstab) and, as part of mounting, scans every recording; one it cannot read is
+# deleted on the spot. A file cut off by a power loss has no index (moov), so the app
+# deleted it before this script could ever see it: on 2026-12-06 the main file open at the
+# power pull (36 s) vanished while the sub-stream file of the same minute was kept. So this
+# script now mounts the card first, while rcS runs it and before S99_Sysctl starts the app,
+# rebuilds the index of any main file that lacks one (recover_mp4, which walks the frame
+# data that actually reached the card), and unmounts. The app then finds a readable file.
+#
+# It must never stop the camera from booting. Every step has a fall-through: no card, an
+# already-mounted card, an unknown filesystem or a failed mount skip the repair; the
+# repair is terminated after REPAIR_LIMIT seconds. The script reports a card
+# release only after a normal unmount. Recovery data stays outside Mp4Record
+# until the repaired index and preserved timestamp are durable.
+#
+# Look at the two newest dates for newly cut files and revisit dates with pending recoveries.
+#
+# Phase 2, in the background once the app has mounted the card, only reads: it copies the
+# phase-1 log onto the card and lists the newest files after the app's own scan, which
+# shows whether the app kept the repaired file. It no longer repairs anything, because by
+# then the recorder is writing a new file that has no index yet.
+#
+# Log: /mnt/sda/recover/log (readable at /downloadfile/recover/log). The two newest main
+# files are always probed (recover_mp4 --probe, read-only), and every repaired file is too:
+# a PROBE line gives the file size, the mdat's declared size, where the last frame ends,
+# how many bytes follow it, frame and keyframe counts. Log times are the camera clock at
+# that point in the boot, which may not have been set yet.
+#
+# Overridable for the off-camera test (verify/test_recrecover_boot.sh):
+#   RECOVER_DEVS, RECOVER_PRE_MNT, RECOVER_SD_MNT, RECOVER_TOOL, RECOVER_LIMIT,
+#   RECOVER_DEV_WAIT, RECOVER_MOUNTS, RECOVER_PRE_LOG, RECOVER_PHASE2_DELAY,
+#   RECOVER_WATCHDOG, RECOVER_UMOUNT_LIMIT
 
-REC=/mnt/sda/Mp4Record
-DIRR=/mnt/sda/recover
-LOG=$DIRR/log
-TOOL=/usr/bin/recover_mp4
-mkdir -p "$DIRR" 2>/dev/null
-# mkdir in log() too: the top-level mkdir can run before /mnt/sda is mounted/writable
-# at early boot, so re-ensure the dir each time we log (otherwise log lines are lost).
-log(){ mkdir -p "$DIRR" 2>/dev/null; echo "[$(date '+%F %T')] $*" >>"$LOG" 2>/dev/null; }
+DEVS=${RECOVER_DEVS:-"/dev/hd/sda1 /dev/hd/sda"}   # made by mdev's autosd.sh at S07
+PRE_MNT=${RECOVER_PRE_MNT:-/mnt/tmp/recpre}
+SD_MNT=${RECOVER_SD_MNT:-/mnt/sda}
+TOOL=${RECOVER_TOOL:-/usr/bin/recover_mp4}
+REPAIR_LIMIT=${RECOVER_LIMIT:-60}
+UMOUNT_LIMIT=${RECOVER_UMOUNT_LIMIT:-10}
+DEV_WAIT=${RECOVER_DEV_WAIT:-10}
+MOUNTS=${RECOVER_MOUNTS:-/proc/mounts}
+PRE_LOG=${RECOVER_PRE_LOG:-/mnt/tmp/recover_pre.log}   # tmpfs: lines from before the card is writable
+PHASE2_DELAY=${RECOVER_PHASE2_DELAY:-30}
+WATCHDOG=${RECOVER_WATCHDOG:-"$TOOL"}
+OUT=/tmp/recover_mp4.out
+ERR=/tmp/recover_mp4.err
 
-run(){
-    i=0; while [ ! -d "$REC" ] && [ $i -lt 90 ]; do sleep 1; i=$((i+1)); done
-    [ -d "$REC" ] || { log "no $REC; exit"; return; }
-    [ -x "$TOOL" ] || { log "tool $TOOL missing; exit"; return; }
-    log "===== recovery scan start ====="
+now(){ date '+%F %T'; }
+pre_log(){ echo "[$(now)] $*" >>"$PRE_LOG" 2>/dev/null; }
 
-    # rotate log if big
+# repair <card root>: recover every RecM*.mp4 without an index in the two newest date folders.
+repair(){
+    ROOT=$1; REC=$ROOT/Mp4Record; LOGD=$ROOT/recover; LOG=$LOGD/log
+    mkdir -p "$LOGD" 2>/dev/null
+    log(){ echo "[$(now)] $*" >>"$LOG" 2>/dev/null; }
     if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null)" -gt 262144 ]; then mv "$LOG" "$LOG.old" 2>/dev/null; fi
+    log "===== recovery scan start (before app) ====="
+    [ -x "$TOOL" ] || { log "tool $TOOL missing"; return; }
+    DIRS=$(ls -d "$REC"/*/ 2>/dev/null | tail -2)
+    [ -n "$DIRS" ] || [ -d "$LOGD/pending" ] || { log "no date folders; skip"; return; }
+    NEWEST=$(echo "$DIRS" | tail -1)
 
-    # find a reference good file (already has a moov => tool exits 2)
+    # measurement: probe the two newest main files, whether or not they have an index
+    if [ -n "$NEWEST" ]; then
+        ls -lt "$NEWEST" 2>/dev/null | sed -n '2,7p' | while read -r l; do log "  newest: $l"; done
+        for f in $(ls -t "$NEWEST"RecM*.mp4 2>/dev/null | head -2); do
+            "$TOOL" --probe "$f" "$f" >"$OUT" 2>&1
+            grep '^PROBE' "$OUT" | while read -r l; do log "  ${f##*/}: $l"; done
+        done
+    fi
+
+    # a reference good file (has a moov: the tool exits 2), newest folder first
     REF=""
-    for f in "$REC"/*/RecM09_*.mp4; do
-        [ -f "$f" ] || continue
-        "$TOOL" "$f" "$f" >/dev/null 2>&1
-        [ $? -eq 2 ] && { REF="$f"; break; }
+    for dd in $(echo "$DIRS" | sort -r); do
+        for f in "$dd"RecM*.mp4; do
+            [ -f "$f" ] || continue
+            "$TOOL" --has-index "$f" >/dev/null 2>&1
+            [ $? -eq 2 ] && { REF="$f"; break 2; }
+        done
     done
-    [ -n "$REF" ] || { log "no complete reference file found; skip"; return; }
-    log "reference: $REF"
+    if [ -n "$REF" ]; then log "reference: $REF"; else log "no complete reference file found"; fi
 
-    # recover orphans (main stream)
-    for f in "$REC"/*/RecM09_*.mp4; do
-        [ -f "$f" ] || continue
-        OUT=$("$TOOL" "$f" "$REF" 2>>"$LOG"); rc=$?
-        if [ $rc -eq 0 ]; then
-            dur=$(echo "$OUT" | sed -n 's/.*RECOVERED_DURATION_SEC=\([0-9][0-9]*\).*/\1/p')
-            log "RECOVERED $f (dur=${dur}s)"
-            # fix filename end-time = start + recovered duration (passes camera duration check)
-            if [ -n "$dur" ]; then
-                base=$(basename "$f"); d=$(dirname "$f"); start=$(echo "$base" | cut -d_ -f3)
-                newend=$(awk -v s="$start" -v dd="$dur" 'BEGIN{h=substr(s,1,2)+0;m=substr(s,3,2)+0;se=substr(s,5,2)+0;t=h*3600+m*60+se+dd;printf "%02d%02d%02d",int(t/3600)%24,int(t/60)%60,t%60}')
-                f1=$(echo "$base" | cut -d_ -f1); f2=$(echo "$base" | cut -d_ -f2); rest=$(echo "$base" | cut -d_ -f5-)
-                nn="${f1}_${f2}_${start}_${newend}_${rest}"
-                if [ "$nn" != "$base" ]; then mv "$f" "$d/$nn" 2>/dev/null && log "  renamed -> $nn"; fi
+    SKIP=0
+    DATES=$(
+        for dd in $DIRS; do
+            dd=${dd%/}; echo "${dd##*/}"
+        done
+        for pending in "$LOGD"/pending/*/RecM*.mp4.recover-state; do
+            [ -f "$pending" ] || continue
+            dd=${pending%/*}; echo "${dd##*/}"
+        done
+    )
+    DATES=$(echo "$DATES" | sort -u)
+    for day in $DATES; do
+        dd=$REC/$day
+        work=$LOGD/pending/$day
+        mkdir -p "$dd" "$work" || continue
+        for entry in "$work"/RecM*.mp4.recover-state "$dd"/RecM*.mp4; do
+            [ -f "$entry" ] || continue
+            case "$entry" in
+                *.recover-state) prefix=${entry%.recover-state}; f=$dd/${prefix##*/} ;;
+                *) f=$entry; prefix=$work/${f##*/}; [ ! -f "$prefix.recover-state" ] || continue ;;
+            esac
+            [ -n "$REF" ] || [ -f "$prefix.recover-state" ] || continue
+            "$TOOL" --stage-prefix "$prefix" "$f" "${REF:-$f}" >"$OUT" 2>"$ERR"
+            rc=$?
+            if [ $rc -eq 2 ]; then SKIP=$((SKIP+1)); continue; fi
+            while read -r l; do log "  $l"; done <"$ERR"
+            if [ $rc -eq 0 ]; then
+                dur=$(sed -n 's/.*RECOVERED_DURATION_SEC=\([0-9][0-9]*\).*/\1/p' "$OUT")
+                target=$(sed -n 's/^RECOVERED_PATH=//p' "$OUT")
+                log "RECOVERED $target (dur=${dur}s)"
+            elif [ $rc -eq 3 ]; then
+                log "UNRECOVERABLE (left in place) $f"
+            else
+                log "recover_mp4 rc=$rc on $f (pending recovery retained)"
             fi
-        elif [ $rc -eq 3 ]; then
-            log "UNRECOVERABLE (left in place) $f"
-        fi
-        # rc 2 = already valid -> skip
+        done
+        rmdir "$work" 2>/dev/null || :
     done
-    log "===== recovery scan done ====="
+    log "  $SKIP file(s) already had an index"
+    log "===== recovery scan done (before app) ====="
 }
-( run ) &
-disown 2>/dev/null
+
+# Phase 1: before the app. Bounded; every failure falls through to a normal boot.
+pre(){
+    : >"$PRE_LOG" 2>/dev/null
+    [ -x "$WATCHDOG" ] || { pre_log "pre: recovery watchdog unavailable; skip"; return; }
+    DEV=""; i=0
+    while [ -z "$DEV" ] && [ $i -le "$DEV_WAIT" ]; do
+        for d in $DEVS; do [ -b "$d" ] && { DEV=$d; break; }; done
+        [ -n "$DEV" ] || { sleep 1; i=$((i+1)); }
+    done
+    [ -n "$DEV" ] || { pre_log "pre: no card device ($DEVS) after ${DEV_WAIT}s; skip"; return; }
+    REAL=$(readlink -f "$DEV" 2>/dev/null); [ -n "$REAL" ] || REAL=$DEV
+    if grep -q -e "^$DEV " -e "^$REAL " "$MOUNTS" 2>/dev/null; then pre_log "pre: $DEV already mounted; skip"; return; fi
+    TYPE=$(blkid "$DEV" 2>/dev/null | sed -n 's/.*TYPE="\([a-z0-9]*\)".*/\1/p')
+    case "$TYPE" in exfat|vfat) ;; *) pre_log "pre: $DEV filesystem '$TYPE' not handled; skip"; return ;; esac
+    mkdir -p "$PRE_MNT" 2>/dev/null
+    if ! "$WATCHDOG" --watch-worker "$UMOUNT_LIMIT" mount -t "$TYPE" -o rw,noatime "$DEV" "$PRE_MNT" 2>>"$PRE_LOG"; then pre_log "pre: mount $DEV ($TYPE) failed; skip"; return; fi
+    pre_log "pre: mounted $DEV ($TYPE)"
+    if [ -d "$PRE_MNT/Mp4Record" ] || [ -d "$PRE_MNT/recover/pending" ]; then
+        T0=$(date +%s)
+        "$WATCHDOG" --watch-worker "$REPAIR_LIMIT" sh "$0" repair "$PRE_MNT" 2>>"$PRE_LOG"
+        result=$?
+        case $result in
+            124) pre_log "pre: repair passed ${REPAIR_LIMIT}s; worker group stopped" ;;
+            125) pre_log "pre: worker exit unverified; card release unverified"; return ;;
+            0) ;;
+            *) pre_log "pre: repair worker exited $result" ;;
+        esac
+        pre_log "pre: repair took $(( $(date +%s) - T0 ))s"
+    fi
+    if ! "$WATCHDOG" --watch-worker "$UMOUNT_LIMIT" umount "$PRE_MNT" 2>>"$PRE_LOG"; then
+        pre_log "pre: could not release card"
+        return
+    fi
+    pre_log "pre: card released"
+}
+
+# Phase 2: after the app has mounted the card. Read-only on the recordings.
+post(){
+    i=0; while [ ! -d "$SD_MNT/Mp4Record" ] && [ $i -lt 90 ]; do sleep 1; i=$((i+1)); done
+    [ -d "$SD_MNT/Mp4Record" ] || return
+    mkdir -p "$SD_MNT/recover" 2>/dev/null
+    LOG=$SD_MNT/recover/log
+    [ -s "$PRE_LOG" ] && cat "$PRE_LOG" >>"$LOG" 2>/dev/null
+    sleep "$PHASE2_DELAY"
+    NEWEST=$(ls -d "$SD_MNT/Mp4Record"/*/ 2>/dev/null | tail -1)
+    [ -n "$NEWEST" ] && ls -lt "$NEWEST" 2>/dev/null | sed -n '2,9p' | while read -r l; do
+        echo "[$(now)]   newest after the app's scan: $l" >>"$LOG" 2>/dev/null; done
+}
+
+case "$1" in
+    pre)    pre ;;                     # test hooks
+    post)   post ;;
+    repair) repair "$2" ;;
+    *)    pre; ( post ) & ;;
+esac
 exit 0

@@ -1,10 +1,9 @@
 #!/bin/bash
 # Repeatable end-to-end test of the power-cut recovery binary (recover_mp4).
 #
-# Takes any GOOD recording from the camera (one that still has its moov), simulates two
-# failure modes, recovers each, and decode-validates the result:
-#   1. clean orphan   — moov removed (camera never wrote it on power loss)
-#   2. power-cut orphan— moov removed AND the tail chopped (cut mid-write)
+# Takes a GOOD recording from the camera (one that still has its moov), simulates
+# loss of the index with and without the camera's front padding, then repeats
+# the front-padding case with the tail chopped to simulate a cut mid-write.
 # For the clean case it also asserts the recovered video+audio sample tables are
 # byte-identical to the original and that the recovered audio PCM matches bit-for-bit.
 #
@@ -49,30 +48,58 @@ else
 fi
 
 # ---- helpers ----
-strip() {  # strip <src> <dst> <chop_bytes>
-  python3 - "$1" "$2" "$3" <<'PY'
+strip() {  # strip <src> <dst> <chop_bytes> <front|append>
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
 import struct,sys
-src,dst,chop=sys.argv[1],sys.argv[2],int(sys.argv[3])
+src,dst,chop,layout=sys.argv[1],sys.argv[2],int(sys.argv[3]),sys.argv[4]
 d=open(src,"rb").read(); o=0; out=bytearray()
 while o+8<=len(d):
     sz=struct.unpack(">I",d[o:o+4])[0]; t=d[o+4:o+8]
     if sz==1: sz=struct.unpack(">Q",d[o+8:o+16])[0]
     elif sz==0: sz=len(d)-o
-    if t!=b"moov": out+=d[o:o+sz]
+    if sz<8 or o+sz>len(d): sys.exit(f"invalid source box {t!r} at {o}")
+    if t==b"moov" and layout=="front": out+=struct.pack(">I4s",sz,b"skip")+bytes(sz-8)
+    elif t!=b"moov" and (layout=="front" or t not in (b"skip",b"free")): out+=d[o:o+sz]
     o+=sz
 if chop: out=out[:len(out)-chop]
 open(dst,"wb").write(out)
 PY
 }
 decode_ok() {  # decode_ok <file>  -> prints stream summary, fails on decode error
+  local err
   "$FFPROBE" -v error -show_entries stream=codec_type,nb_frames,duration -of csv=p=0 "$1"
-  local err; err="$("$FFMPEG" -v error -i "$1" -f null - 2>&1 | head -3)"
-  [ -z "$err" ] || { echo "   DECODE ERRORS: $err"; return 1; }
+  err="$("$FFMPEG" -nostdin -v error -xerror -threads 2 -i "$1" -f null - 2>&1)" || {
+    printf '%s\n' "$err" >&2; return 1;
+  }
+  [[ -z "$err" ]] || { printf '%s\n' "$err" >&2; return 1; }
+}
+repair() {  # repair <file> <front|append>
+  local stamp output
+  stamp="$(stat -c %y "$1")"
+  output="$(qemu-aarch64-static "$W/recover_mp4" "$1" "$GOOD" 2>&1)" || {
+    printf '%s\n' "$output" >&2; return 1;
+  }
+  printf '%s\n' "$output"
+  [[ "$(stat -c %y "$1")" == "$stamp" ]] || { echo '   mtime changed' >&2; return 1; }
+  case "$2" in
+    front) grep -Fq 'wrote into the front hole' <<<"$output" ;;
+    append) grep -Fq 'appended' <<<"$output" ;;
+  esac
+}
+probe() {
+  local before after rc=0 output
+  before="$(stat -c %y "$1");$(sha256sum "$1")"
+  output="$(qemu-aarch64-static "$W/recover_mp4" --probe "$1" "$GOOD" 2>&1)" || rc=$?
+  printf '%s\n' "$output"
+  [[ $rc -eq 4 && "$output" == PROBE* ]] || { echo "   unexpected probe result: $rc" >&2; return 1; }
+  after="$(stat -c %y "$1");$(sha256sum "$1")"
+  [[ "$after" == "$before" ]] || { echo '   probe changed the file' >&2; return 1; }
 }
 
-echo "==> 2) CLEAN orphan (moov removed)"
-strip "$GOOD" "$W/clean.mp4" 0
-qemu-aarch64-static "$W/recover_mp4" "$W/clean.mp4" "$GOOD" 2>&1 | grep -E 'recovered|synced|moov' || true
+echo "==> 2) CLEAN orphan (native front padding)"
+strip "$GOOD" "$W/clean.mp4" 0 front
+probe "$W/clean.mp4"
+repair "$W/clean.mp4" front
 decode_ok "$W/clean.mp4"
 
 echo "==> 3) byte-exactness vs original (clean case)"
@@ -113,13 +140,97 @@ PY
 
 echo "==> 4) audio PCM bit-identical (clean case)"
 if [ "$AUDIO" = 1 ]; then
-  "$FFMPEG" -v error -i "$W/clean.mp4" -map 0:a -f s16le - 2>/dev/null | md5sum | awk '{print "   rec:",$1}'
-  "$FFMPEG" -v error -i "$GOOD"        -map 0:a -f s16le - 2>/dev/null | md5sum | awk '{print "   ref:",$1}'
+  rec_pcm="$("$FFMPEG" -nostdin -v error -xerror -i "$W/clean.mp4" -map 0:a -f s16le - | sha256sum)"
+  ref_pcm="$("$FFMPEG" -nostdin -v error -xerror -i "$GOOD" -map 0:a -f s16le - | sha256sum)"
+  [[ "$rec_pcm" == "$ref_pcm" ]] || { echo '   recovered PCM differs from reference' >&2; exit 1; }
+  echo "   matched: $rec_pcm"
 else echo "   (skipped — video-only build)"; fi
 
-echo "==> 5) POWER-CUT orphan (moov removed + ${CHOP}B tail chopped)"
-strip "$GOOD" "$W/cut.mp4" "$CHOP"
-qemu-aarch64-static "$W/recover_mp4" "$W/cut.mp4" "$GOOD" 2>&1 | grep -E 'recovered|synced|moov' || true
-decode_ok "$W/cut.mp4"
+echo "==> 5) CLEAN orphan (no front padding)"
+strip "$GOOD" "$W/append.mp4" 0 append
+repair "$W/append.mp4" append
+decode_ok "$W/append.mp4"
 
-echo "==> PASS: recovery produced valid, decodable files for both failure modes."
+echo "==> 6) POWER-CUT orphan (moov removed + ${CHOP}B tail chopped)"
+strip "$GOOD" "$W/cut.mp4" "$CHOP" front
+repair "$W/cut.mp4" front
+decode_ok "$W/cut.mp4"
+python3 - "$FFPROBE" "$GOOD" "$W/cut.mp4" <<'PY'
+import json
+import subprocess
+import sys
+
+ffprobe, good, cut = sys.argv[1:]
+
+def video_hashes(path):
+    data = subprocess.check_output([
+        ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets",
+        "-show_data_hash", "SHA256", "-show_entries", "packet=data_hash", "-of", "json", path,
+    ])
+    return [packet["data_hash"] for packet in json.loads(data)["packets"]]
+
+reference, recovered = video_hashes(good), video_hashes(cut)
+if not recovered or recovered != reference[:len(recovered)]:
+    sys.exit("truncated recording is not a prefix of complete source video frames")
+print(f"   verified {len(recovered)} complete video packets")
+PY
+
+echo "==> 7) split slice headers and damaged reference parameters"
+python3 - "$GOOD" "$W" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+reference, work = map(Path, sys.argv[1:])
+length = struct.pack(">I", 8)
+first_slice = length + b"\x02\x01\x80\0\0\0\0\0"
+continuation = length + b"\x02\x01\0\0\0\0\0\0"
+for count in range(8):
+    payload = first_slice * 2 + continuation[:count]
+    (work / f"half-slice-{count}.mp4").write_bytes(
+        struct.pack(">I4s", len(payload) + 8, b"mdat") + payload
+    )
+payload = first_slice * 2 + b"\x00\x40"
+(work / "short-trailing-data.mp4").write_bytes(
+    struct.pack(">I4s", len(payload) + 8, b"mdat") + payload
+)
+
+data = bytearray(reference.read_bytes())
+box = data.index(b"hvcC")
+config = box + 4
+assert data[config] == 1
+offset = config + 23
+for _ in range(data[config + 22]):
+    nal_type = data[offset] & 63
+    count = int.from_bytes(data[offset + 1 : offset + 3], "big")
+    offset += 3
+    for _ in range(count):
+        size = int.from_bytes(data[offset : offset + 2], "big")
+        offset += 2
+        if nal_type == 34:
+            damaged_header = bytearray(data)
+            damaged_header[offset + 1] &= 0xF8
+            (work / "damaged-header.mp4").write_bytes(damaged_header)
+            damaged_id = bytearray(data)
+            damaged_id[offset + 2] = 0x82  # PPS ID zero, SPS ID prefix outside 0..15.
+            (work / "damaged-pps-sps-id.mp4").write_bytes(damaged_id)
+            data[offset + 2 : offset + size] = bytes(size - 2)
+            (work / "damaged-pps-body.mp4").write_bytes(data)
+            sys.exit(0)
+        offset += size
+sys.exit("reference has no PPS to test")
+PY
+for count in {0..7}; do
+  probe "$W/half-slice-$count.mp4" | grep -F 'frames=1 '
+done
+probe "$W/short-trailing-data.mp4" | grep -F 'frames=2 '
+rc=0
+qemu-aarch64-static "$W/recover_mp4" --has-index "$GOOD" || rc=$?
+[[ $rc -eq 2 ]] || { echo "good reference rejected (rc=$rc)" >&2; exit 1; }
+for damage in header pps-sps-id pps-body; do
+  rc=0
+  qemu-aarch64-static "$W/recover_mp4" --has-index "$W/damaged-$damage.mp4" || rc=$?
+  [[ $rc -eq 3 ]] || { echo "damaged $damage reference accepted (rc=$rc)" >&2; exit 1; }
+done
+
+echo "==> PASS: front and appended indexes, read-only probe, unchanged mtime and clean decode."
