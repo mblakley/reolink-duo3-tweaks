@@ -537,7 +537,7 @@ static int track_index(uint8_t *b,long tr,long end,int video,long media_start,lo
     uint64_t timed=0;
     for(uint32_t i=0;i<timings;i++,time+=8){
         uint32_t n=rd32_r(b,time);
-        if(!n || (!rd32_r(b,time+4) && i+1!=timings) || (timed+=n)>samples) return 0;   /* only the final sample may have duration 0 */
+        if(!n || (!rd32_r(b,time+4) && (i+1!=timings || n!=1)) || (timed+=n)>samples) return 0;   /* only the final sample may have duration 0 */
     }
     if(timed!=samples) return 0;
     int width=4;
@@ -809,7 +809,10 @@ int main(int argc,char**argv){
      * REC_TOTAL_SECONDS spreads the samples over a known wall-clock duration instead. Unset on the camera.
      * Recovered audio, below, replaces this with its own clock. */
     { const char *ts=getenv("REC_TOTAL_SECONDS"); double secs=ts?atof(ts):0;
-      if(N>0 && secs>=1 && secs<=86400){ delta=(uint32_t)(secs*media_ts/N); if(delta==0) delta=1; dur_media=(uint32_t)((uint64_t)N*delta); } }
+      /* Durations are 32-bit in media units: keep N*delta below 2^32 (about 13 h at 90 kHz). */
+      double span=secs*(double)media_ts;
+      if(N>0 && secs>=1 && span<4294967295.0){ delta=(uint32_t)(span/N); if(delta==0) delta=1; dur_media=(uint32_t)((uint64_t)N*delta); }
+      else if(ts) fprintf(stderr,"REC_TOTAL_SECONDS=%s ignored (out of range)\n",ts); }
     uint32_t dur_movie=(uint32_t)((uint64_t)dur_media*movie_ts/media_ts);
     fprintf(stderr,"media_ts=%u movie_ts=%u delta=%u dur=%us\n",media_ts,movie_ts,delta,dur_media/ (media_ts?media_ts:1));
 
