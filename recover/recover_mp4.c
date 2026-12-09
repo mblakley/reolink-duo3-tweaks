@@ -15,7 +15,16 @@
  * we silently fall back to video-only — audio never blocks video recovery.
  *
  * Video frames are spaced at a fixed FPS (the camera's configured 20 fps) — exact
- * per-frame timing lives only in the lost moov, so constant-rate is the correct recovery.
+ * per-frame timing lives only in the lost moov, so constant-rate is the recovery on the
+ * camera. The recorded rate does vary (about 19.5 to 20 fps on the 7680x2160 main stream), so
+ * the playback length of a video-only recovery is approximate; for offline repair of a file whose
+ * wall-clock length is known, REC_TOTAL_SECONDS=<s> spreads the samples over that length instead.
+ * When audio is recovered its sample clock sets the video timing and the override is ignored.
+ *
+ * Reference files from the 7680x2160 firmware differ from older ones in three ways the
+ * validation and the walk tolerate: the hvcC PPS ends in a zero byte, the last stts entry has
+ * duration 0, and VPS/SPS/PPS precede every keyframe inside the mdat (they belong to the
+ * keyframe's sample, not to samples of their own).
  *
  * Usage: recover_mp4 [--probe] <orphan.mp4> <reference_good.mp4>   (edits orphan in place)
  *   --probe: measure only (how far the frame data reaches), change nothing.
@@ -451,6 +460,8 @@ static int hevc_id(const uint8_t *bytes,unsigned bits,unsigned *next,unsigned li
 }
 
 static int pps_prefix(const uint8_t *nal,unsigned len){
+    /* Some camera firmware pads the hvcC PPS with trailing zero bytes after the RBSP stop bit. */
+    while(len>4 && !nal[len-1]) len--;
     if(len<4 || !nal[len-1]) return 0;
     unsigned syntax_bits=(len-2)*8-1;
     for(unsigned last=nal[len-1]; !(last&1); last>>=1) syntax_bits--;
@@ -526,7 +537,7 @@ static int track_index(uint8_t *b,long tr,long end,int video,long media_start,lo
     uint64_t timed=0;
     for(uint32_t i=0;i<timings;i++,time+=8){
         uint32_t n=rd32_r(b,time);
-        if(!n || !rd32_r(b,time+4) || (timed+=n)>samples) return 0;
+        if(!n || (!rd32_r(b,time+4) && (i+1!=timings || n!=1)) || (timed+=n)>samples) return 0;   /* only the final sample may have duration 0 */
     }
     if(timed!=samples) return 0;
     int width=4;
@@ -712,12 +723,20 @@ int main(int argc,char**argv){
         long ln; int t=valid_nal(p,&ln);
         if(starts_au(p,t)){
             long au_off=p; uint32_t au_sz=ln+4; uint8_t is_key=(t>=16&&t<=23)?1:0; p+=4+ln;
+            /* Parameter sets / SEI that precede a picture belong to that picture's sample, so a
+             * new access unit only starts once the current one already holds a slice. */
+            int has_vcl=(t<=31);
             while(p+8<=md1){
                 long ln2; int t2=valid_nal(p,&ln2);
                 if(t2<0) break;
-                if(starts_au(p,t2)) break;
+                if(starts_au(p,t2) && has_vcl) break;
+                if(t2<=31) has_vcl=1;
                 au_sz+=ln2+4; if(t2>=16&&t2<=23) is_key=1; p+=4+ln2;
             }
+            /* Parameter sets with no slice after them are not a picture. A camera writes the
+             * picture straight after its parameter sets, so this is where a power cut fell
+             * between the two (or inside the slice): the recoverable video ends here. */
+            if(!has_vcl) break;
             /* A power cut may leave the first slice intact and truncate the
              * next slice of the same picture. Do not index that partial frame. */
             if(truncated_continuation(p,has_moov)) break;
@@ -786,6 +805,14 @@ int main(int argc,char**argv){
     if(media_ts==0) media_ts=90000; if(movie_ts==0) movie_ts=1000;
     uint32_t delta = media_ts/FPS; if(delta==0) delta=media_ts/20+1;
     uint32_t dur_media=(uint32_t)((uint64_t)N*delta);
+    /* Offline use: cameras that record a variable frame rate do not run at the fixed FPS above.
+     * REC_TOTAL_SECONDS spreads the samples over a known wall-clock duration instead. Unset on the camera.
+     * Recovered audio, below, replaces this with its own clock. */
+    { const char *ts=getenv("REC_TOTAL_SECONDS"); double secs=ts?atof(ts):0;
+      /* Durations are 32-bit in media units: keep N*delta below 2^32 (about 13 h at 90 kHz). */
+      double span=secs*(double)media_ts;
+      if(N>0 && secs>=1 && span<4294967295.0){ delta=(uint32_t)(span/N); if(delta==0) delta=1; dur_media=(uint32_t)((uint64_t)N*delta); }
+      else if(ts) fprintf(stderr,"REC_TOTAL_SECONDS=%s ignored (out of range)\n",ts); }
     uint32_t dur_movie=(uint32_t)((uint64_t)dur_media*movie_ts/media_ts);
     fprintf(stderr,"media_ts=%u movie_ts=%u delta=%u dur=%us\n",media_ts,movie_ts,delta,dur_media/ (media_ts?media_ts:1));
 

@@ -13,6 +13,12 @@
 #   python3, and — for AUDIO recovery — the Helix AAC source fetched per
 #   recover/helix/README.md (absent => the test exercises video-only recovery).
 #
+# Run it on a recording of EACH camera generation you ship to. The 7680x2160 variable-frame-rate
+# firmware writes hvcC/stts/mdat differently from older recordings (zero-padded PPS, a zero-duration
+# last sample, parameter sets ahead of every keyframe); a reference of that kind exercises those paths
+# in steps 2-7, and a tool that only knew the older layout rejects it as a reference or splits it
+# into the wrong samples (step 3 then reports hundreds of extra samples).
+#
 # Usage: bash verify/test_recover_mp4.sh <good_recording.mp4> [chop_bytes]
 set -euo pipefail
 GOOD="${1:?usage: bash verify/test_recover_mp4.sh <good_recording.mp4> [chop_bytes]}"
@@ -133,23 +139,40 @@ for ty in ([b"vide",b"soun"] if audio else [b"vide"]):
     ra,rb=a.get(ty,[]),b.get(ty,[])
     m=sum(1 for i in range(min(len(ra),len(rb))) if ra[i]!=rb[i])
     s="OK" if (ra==rb) else "MISMATCH"
-    if ra!=rb: ok=False
+    # With no audio after it, the last picture of a file cannot be confirmed complete, so the
+    # tool withholds it. Accept exactly that one missing sample, and only for a video-only reference.
+    if ra!=rb and ty==b"vide" and b"soun" not in a and rb==ra[:-1]:
+        s="OK (final picture withheld, video-only reference)"
+    elif ra!=rb: ok=False
     print(f"   {ty.decode()}: ref={len(ra)} rec={len(rb)} size_mismatches={m} [{s}]")
 sys.exit(0 if ok else 1)
 PY
 
 echo "==> 4) audio PCM bit-identical (clean case)"
-if [ "$AUDIO" = 1 ]; then
+REF_AUDIO="$("$FFPROBE" -v error -select_streams a -show_entries stream=index -of csv=p=0 "$GOOD")"
+if [ "$AUDIO" = 1 ] && [ -n "$REF_AUDIO" ]; then
   rec_pcm="$("$FFMPEG" -nostdin -v error -xerror -i "$W/clean.mp4" -map 0:a -f s16le - | sha256sum)"
   ref_pcm="$("$FFMPEG" -nostdin -v error -xerror -i "$GOOD" -map 0:a -f s16le - | sha256sum)"
   [[ "$rec_pcm" == "$ref_pcm" ]] || { echo '   recovered PCM differs from reference' >&2; exit 1; }
   echo "   matched: $rec_pcm"
-else echo "   (skipped — video-only build)"; fi
+else echo "   (skipped: video-only build, or a reference without an audio track)"; fi
 
 echo "==> 5) CLEAN orphan (no front padding)"
 strip "$GOOD" "$W/append.mp4" 0 append
 repair "$W/append.mp4" append
 decode_ok "$W/append.mp4"
+
+echo "==> 5b) wall-clock duration override (REC_TOTAL_SECONDS)"
+# Video-only: the override sets the video length. With audio recovered, the
+# audio sample clock sets it and the override must be ignored (A/V stay in sync).
+strip "$GOOD" "$W/dur.mp4" 0 append
+REC_TOTAL_SECONDS=123 qemu-aarch64-static "$W/recover_mp4" "$W/dur.mp4" "$GOOD" >/dev/null 2>&1
+vdur="$("$FFPROBE" -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$W/dur.mp4")"
+adur="$("$FFPROBE" -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$W/dur.mp4")"
+if [ -n "$adur" ]; then want="$adur"; why="audio clock wins"; else want=123; why="override applied"; fi
+python3 -c "import sys; sys.exit(0 if abs(float(sys.argv[1])-float(sys.argv[2]))<1.5 else 1)" "$vdur" "$want"   || { echo "   video duration $vdur s, expected about $want ($why)" >&2; exit 1; }
+decode_ok "$W/dur.mp4"
+echo "   video duration $vdur s ($why)"
 
 echo "==> 6) POWER-CUT orphan (moov removed + ${CHOP}B tail chopped)"
 strip "$GOOD" "$W/cut.mp4" "$CHOP" front
