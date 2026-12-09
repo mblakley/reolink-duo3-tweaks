@@ -409,12 +409,16 @@ echo "==> 6d) root shell: SOCCERCAM_ROOTSHELL=$ROOTSHELL"
 # that "none" means none whatever base this is ever pointed at.
 rm -f rootfs_unpacked/etc/init.d/S36_RootShell rootfs_unpacked/usr/bin/rootshell_gate \
       rootfs_unpacked/etc/soccercam_rootshell.sha256
+# Whatever the mode, no other init script may start a network listener: the
+# only shell this builder ships is the keyed one installed below. (Stock
+# S25_Net ends with a bare `telnetd`; the stock busybox has no such applet, so
+# it does nothing: docs/2026-12-09_KEYED_RECOVERY_SHELL.md.)
+if grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rootfs_unpacked/etc/init.d 2>/dev/null | grep -q .; then
+  echo "ERROR: an init script in the base starts tcpsvd or inetd; refusing:"
+  grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rootfs_unpacked/etc/init.d
+  exit 1
+fi
 if [[ "$ROOTSHELL" == "none" ]]; then
-  if grep -rlE '^[^#]*tcpsvd' rootfs_unpacked/etc/init.d 2>/dev/null | grep -q .; then
-    echo "ERROR: an init script in the base starts tcpsvd; refusing to call this pak shell-free:"
-    grep -rlE '^[^#]*tcpsvd' rootfs_unpacked/etc/init.d
-    exit 1
-  fi
   echo "   no root shell installed"
 else
   # The address is a line in the script, rewritten here and then read back.
@@ -534,15 +538,15 @@ case "$ROOTSHELL" in
     echo "   Recovery from a camera that will not start is then by UART or by"
     echo "   reflashing; SOCCERCAM_ROOTSHELL=recovery keeps a way in over a cable." ;;
   recovery)
-    echo " ROOT SHELL: /bin/sh, NO LOGIN, on 192.168.0.3:2323 only."
+    echo " ROOT SHELL: /bin/sh behind a key (rootshell_gate), on 192.168.0.3:2323 only."
     echo "   Reachable only while the camera sits on its boot address, i.e. when"
     echo "   its application has not started. Unreachable on a healthy camera." ;;
   lan)
     echo " ********************************************************************"
-    echo " ROOT SHELL: /bin/sh, NO LOGIN, on EVERY interface, tcp/2323."
-    echo "   Anyone who can reach this camera can run anything on it as root and"
-    echo "   read the admin login baked into this pak. Development use, on a"
-    echo "   network you control. Do not take this build to a shared network."
+    echo " ROOT SHELL: /bin/sh behind a key, on EVERY interface, tcp/2323."
+    echo "   Anyone holding the key who can reach this camera can run anything on"
+    echo "   it as root, and anyone can hold its 4 connection slots busy. Development"
+    echo "   use, on a network you control. Do not take this build to a shared network."
     echo " ********************************************************************" ;;
 esac
 echo

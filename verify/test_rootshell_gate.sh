@@ -88,6 +88,9 @@ QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
 if command -v aarch64-linux-gnu-gcc >/dev/null && [[ -n "$QEMU" ]]; then
   aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -static -o "$W/gate-arm" "$SRC"
   cases "$QEMU" "$W/gate-arm"
+elif [[ "${REQUIRE_AARCH64:-0}" == 1 ]]; then
+  echo "  FAIL: no aarch64-linux-gnu-gcc or qemu-aarch64 (REQUIRE_AARCH64=1)"
+  FAIL=$((FAIL + 1))
 else
   echo "  (skipped: no aarch64-linux-gnu-gcc or qemu-aarch64; the builder runs its own qemu check)"
 fi
@@ -111,7 +114,7 @@ if [[ ${#BB[@]} -gt 0 ]] && "${BB[@]}" --list | grep -qx tcpsvd; then
   "${BB[@]}" tcpsvd -vE -c 4 127.0.0.1 "$PORT" "$W/gate" "$W/key.sha256" >/dev/null 2>&1 &
   SVD_PID=$!
   for _ in $(seq 50); do python3 -c "import socket; socket.create_connection(('127.0.0.1',$PORT),1).close()" 2>/dev/null && break; sleep 0.1; done
-  PYTHONPATH="$ROOT/runtime" python3 - "$PORT" "$KEY" "$W" <<'EOF' && ok "camsh: right key runs, wrong key and no key refused, nothing ran" || bad "camsh end to end"
+  PYTHONPATH="$ROOT/runtime" python3 - "$PORT" "$KEY" "$W" <<'EOF' && ok "camsh: right key runs; wrong key (also a 2 MiB upload) and no key refused; nothing ran" || bad "camsh end to end"
 import os, sys, camsh
 port, key, w = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 os.environ.pop("CAMSH_KEY_FILE", None)
@@ -125,6 +128,11 @@ try:
     camsh.sh(f"touch {w}/ran2", host="127.0.0.1", port=port); raise SystemExit("wrong key ran")
 except camsh.CameraKeyRefused:
     pass
+try:  # a wrong-key upload larger than a socket buffer still reads "denied"
+    camsh.put_file("/tmp/x.txt", ("x" * 63 + "\n") * (2 << 14), host="127.0.0.1", port=port)
+    raise SystemExit("wrong-key upload ran")
+except camsh.CameraKeyRefused:
+    pass
 del os.environ["CAMSH_KEY"]
 try:
     camsh.sh(f"touch {w}/ran2", host="127.0.0.1", port=port); raise SystemExit("no key ran")
@@ -133,7 +141,10 @@ except camsh.CameraKeyMissing:
 assert not os.path.exists(os.path.join(w, "ran2"))
 EOF
 else
-  echo "  (skipped: no busybox tcpsvd)"
+  # Not a skip: without part 3 nothing has shown camsh and tcpsvd working with
+  # the gate, so a run that cannot do it must not report green.
+  echo "  FAIL: no busybox for tcpsvd (install busybox, or set CAMERA_ROOTFS=<unpacked rootfs>)"
+  FAIL=$((FAIL + 1))
 fi
 
 echo

@@ -337,26 +337,18 @@ else
     echo "   (skipped -- sensor keeps its 25.00 fps ceiling)"
 fi
 
-echo "==> 6) Recovery shell without the recording override"
+echo "==> 6) No root shell, no recording override"
 # The carried probe script asserted /mnt/sda/netstate/override at every boot,
-# which made S99_NetState yield and let the camera record at home. Strip that
-# (and the unrelated one-shot stitch collection, which also wrote to a card
-# that is 99% full) but KEEP the tcpsvd root shell -- that is the recovery path.
-rm -f rfs/etc/init.d/S36_StitchProbe
-cat > rfs/etc/init.d/S36_RootShell <<'EOS'
-#!/bin/sh
-# S36_RootShell -- recovery channel. One command set per TCP connection:
-# /bin/sh reads stdin to EOF, executes, exits.
-#
-# This script deliberately does NOT touch /mnt/sda/netstate/override. Asserting
-# that flag at boot makes S99_NetState yield permanently and the camera records
-# at home; enabling recording is an explicit operator action, never a build
-# default. See verify/check_recording_default.sh.
-tcpsvd -vE 0.0.0.0 2323 /bin/sh >/dev/null 2>&1 &
-exit 0
-EOS
-chmod 755 rfs/etc/init.d/S36_RootShell
-echo "   S36_StitchProbe -> S36_RootShell (shell kept, override assertion removed)"
+# which made S99_NetState yield and let the camera record at home. It also
+# carried an unauthenticated tcpsvd root shell. Both go: a keyed recovery shell
+# is built only by build_soccercam.sh (SOCCERCAM_ROOTSHELL, rootshell_gate).
+rm -f rfs/etc/init.d/S36_StitchProbe rfs/etc/init.d/S36_RootShell
+if grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rfs/etc/init.d 2>/dev/null | grep -q .; then
+  echo "ERROR: an init script still starts a network listener; refusing:"
+  grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rfs/etc/init.d
+  exit 1
+fi
+echo "   S36_StitchProbe removed; no tcp/2323 shell in this pak"
 
 echo "==> 7) Build manifest"
 cat > rfs/etc/soccercam_build <<EOS

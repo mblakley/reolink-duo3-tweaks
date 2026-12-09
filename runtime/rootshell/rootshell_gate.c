@@ -37,6 +37,9 @@
 #define KEY_MAX 256
 #define READ_TIMEOUT_S 15
 #define DENY_DELAY_S 2
+/* A wrong-key upload (camsh put_file) is read and discarded up to this size or
+ * DENY_DELAY_S, whichever comes first, so the client sees "denied", not a reset. */
+#define DRAIN_MAX (8u << 20)
 
 static int hexval(int c)
 {
@@ -102,7 +105,7 @@ static void deny(void)
     alarm(DENY_DELAY_S);
     for (;;) {
         ssize_t n = read(0, sink, sizeof sink);
-        if (n <= 0 || (total += (size_t)n) >= 65536) break;
+        if (n <= 0 || (total += (size_t)n) >= DRAIN_MAX) break;
     }
     for (;;) pause();
 }
