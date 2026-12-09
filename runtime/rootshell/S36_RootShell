@@ -1,12 +1,15 @@
 #!/bin/sh
-# S36_RootShell -- root shell on tcp/2323. NOT INSTALLED BY DEFAULT: the builder
-# puts it in only for SOCCERCAM_ROOTSHELL=recovery or =lan (builds/build_soccercam.sh).
+# S36_RootShell -- root shell on tcp/2323, behind a key. NOT INSTALLED BY DEFAULT:
+# the builder puts it in only for SOCCERCAM_ROOTSHELL=recovery or =lan
+# (builds/build_soccercam.sh), and only with a key digest.
 #
-# One command set per TCP connection:
-# /bin/sh reads stdin to EOF, executes, exits. There is no login, no banner and
-# no prompt, so any client must be written for that model rather than as an
+# One command set per TCP connection. The first line must be the key
+# (/usr/bin/rootshell_gate checks SHA-256(key) against
+# /etc/soccercam_rootshell.sha256 and closes the connection otherwise); then
+# /bin/sh reads the rest of stdin to EOF, executes, exits. No banner and no
+# prompt, so any client must be written for that model rather than as an
 # interactive session (see runtime/camsh.py, which is the only sanctioned way to
-# drive it).
+# drive it). Until 2026-12-09 there was no key at all.
 #
 # This is the reason recovery from the 2026-08-16 outage took minutes instead of
 # waiting on a UART cable. It is also a loaded gun -- the same shell has write
@@ -26,7 +29,7 @@
 #                starts, the address stays and this is the way back in, over a
 #                direct cable from a host on 192.168.0.0/24. Recovery only.
 #   0.0.0.0      every interface, for a camera under development.
-# There is no login either way.
+# The key is required either way.
 BIND="192.168.0.3"
-tcpsvd -vE "$BIND" 2323 /bin/sh >/dev/null 2>&1 &
+tcpsvd -vE -c 4 "$BIND" 2323 /usr/bin/rootshell_gate /etc/soccercam_rootshell.sha256 >/dev/null 2>&1 &
 exit 0

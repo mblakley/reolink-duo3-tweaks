@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run commands on the camera's probe shell, with destructive ones refused.
 
-The investigation builds start `tcpsvd -vE 0.0.0.0 2323 /bin/sh`, which gives
-an unauthenticated root shell that survives `device` dying. That is the reason
+The investigation builds start a root shell on tcp/2323 that survives `device`
+dying. Until 2026-12-09 it had no login; it now runs behind `rootshell_gate`,
+which wants a key as the first line (set CAMSH_KEY or CAMSH_KEY_FILE). That is the reason
 recovery from the 2026-08-16 outage took minutes instead of waiting on a UART
 cable, and it is also a loaded gun: the same shell has write access to
 `/mnt/sda`, which is where every recording lives.
@@ -30,6 +31,7 @@ Usage as a CLI:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import socket
 import sys
@@ -38,6 +40,8 @@ from contextlib import contextmanager
 
 DEFAULT_HOST = "192.168.86.24"
 DEFAULT_PORT = 2323
+# What rootshell_gate prints, and all it prints, when it refuses a key.
+DENIED = b"denied\n"
 
 # The netstate daemon's kill switch. Asserting this is legitimate as a
 # deliberate, released operator act and never as build state -- see
@@ -98,6 +102,14 @@ class CameraCommandRefused(RuntimeError):
     """Raised instead of sending a command that could destroy data."""
 
 
+class CameraKeyMissing(RuntimeError):
+    """Raised before connecting when no shell key is configured."""
+
+
+class CameraKeyRefused(RuntimeError):
+    """Raised when the camera's rootshell_gate rejects the key."""
+
+
 class RecordingOverrideStuck(RuntimeError):
     """Raised when the override flag survives a release attempt.
 
@@ -133,9 +145,10 @@ def _send_bytes(
     `sh_bytes()`, which check first; the only other user is the override pair
     below, which sends two fixed strings and no free-form input.
     """
+    key = _shell_key()
     s = socket.create_connection((host, port), timeout=timeout)
     try:
-        s.sendall((cmd + "\n").encode())
+        s.sendall(key + b"\n" + (cmd + "\n").encode())
         s.shutdown(socket.SHUT_WR)
         chunks = []
         try:
@@ -148,7 +161,34 @@ def _send_bytes(
             pass
     finally:
         s.close()
-    return b"".join(chunks)
+    out = b"".join(chunks)
+    if out == DENIED:
+        raise CameraKeyRefused(
+            "the camera's shell refused the key (CAMSH_KEY / CAMSH_KEY_FILE); "
+            "nothing was run"
+        )
+    return out
+
+
+def _shell_key() -> bytes:
+    """The shell key: `CAMSH_KEY`, else the first line of `CAMSH_KEY_FILE`.
+
+    Since 2026-12-09 the 2323 listener runs `rootshell_gate`, which wants the
+    key as the first line and closes the connection otherwise. The key is never
+    logged or echoed; the camera holds only its SHA-256.
+    """
+    key = os.environ.get("CAMSH_KEY", "")
+    if not key and os.environ.get("CAMSH_KEY_FILE"):
+        with open(os.environ["CAMSH_KEY_FILE"], encoding="ascii") as f:
+            key = f.readline()
+    key = key.strip()
+    if not key:
+        raise CameraKeyMissing(
+            "set CAMSH_KEY or CAMSH_KEY_FILE: the camera's shell needs its key"
+        )
+    if "\n" in key or "\r" in key or len(key) > 256:
+        raise CameraKeyMissing("the shell key must be one line of at most 256 bytes")
+    return key.encode("ascii")
 
 
 def _send(
