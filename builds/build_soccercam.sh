@@ -32,7 +32,7 @@
 # from; they still work and are kept for that, not as alternatives to choose
 # between.
 #
-# NO ROOT SHELL UNLESS YOU ASK FOR ONE. Until 2026-11-29 this builder always
+# NO ROOT SHELL UNLESS YOU ASK FOR ONE, AND NEVER WITHOUT A KEY. Until 2026-11-29 this builder always
 # installed /etc/init.d/S36_RootShell: /bin/sh on tcp/2323, no login, on every
 # interface. Anyone on the camera's network could run anything as root, and on
 # this firmware that includes reading the camera's admin name and password out
@@ -53,6 +53,22 @@
 #                                 control. runtime/camsh.py needs this.
 #
 # Any other value is an error. The manifest records the choice (rootshell=).
+#
+# Since 2026-12-09 both shell modes also need a key. Until then the shell had no
+# login: on the release (recovery) build, anyone who could reach 192.168.0.3 --
+# a direct cable, a 192.168.0.0/24 neighbour during boot, or a LAN whose DHCP
+# hands the camera exactly that address -- got root and the camera login. Now
+# /usr/bin/rootshell_gate (runtime/rootshell/rootshell_gate.c) reads one line
+# first and runs the shell only if its SHA-256 matches the digest baked into
+# /etc/soccercam_rootshell.sha256. Give the digest, never the key:
+#
+#   SOCCERCAM_ROOTSHELL_KEY_SHA256=<64 lowercase hex>
+#
+# Make the key with `python -c "import secrets; print(secrets.token_hex(32))"`,
+# keep it private (camsh.py reads it from CAMSH_KEY or CAMSH_KEY_FILE), and hash
+# it with `printf %s "$KEY" | sha256sum`. The key crosses the wire in the clear;
+# that is acceptable for a direct recovery cable and a development LAN, which
+# are the only places this listener is reachable.
 #
 # WHY THE RECORDER PATCH (2026-12-06). The camera's recorder closes a finished
 # file every 300 s on its own, seamlessly (no overlap, no gap: measured on
@@ -126,6 +142,19 @@ case "$ROOTSHELL" in
   lan)      ROOTSHELL_BIND="0.0.0.0" ;;
   *) echo "ERROR: SOCCERCAM_ROOTSHELL must be none, recovery or lan, not '$ROOTSHELL'" >&2; exit 1 ;;
 esac
+ROOTSHELL_KEY_SHA256="${SOCCERCAM_ROOTSHELL_KEY_SHA256:-}"
+if [[ "$ROOTSHELL" != none ]]; then
+  [[ "$ROOTSHELL_KEY_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "ERROR: SOCCERCAM_ROOTSHELL=$ROOTSHELL needs SOCCERCAM_ROOTSHELL_KEY_SHA256 (64 lowercase hex," >&2
+    echo "       the SHA-256 of a private random key). The shell is never installed without one." >&2
+    exit 1; }
+  # SHA-256 of the empty string: the gate refuses an empty key anyway, so a pak
+  # with this digest would have a shell nobody can open. Say so now.
+  [[ "$ROOTSHELL_KEY_SHA256" != e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ]] || {
+    echo "ERROR: SOCCERCAM_ROOTSHELL_KEY_SHA256 is the digest of an empty key" >&2; exit 1; }
+elif [[ -n "$ROOTSHELL_KEY_SHA256" ]]; then
+  echo "ERROR: SOCCERCAM_ROOTSHELL_KEY_SHA256 given but SOCCERCAM_ROOTSHELL=none" >&2; exit 1
+fi
 case "$(basename "$OUT")" in
   IPC_NT15NA416MP.*_*.Reolink-Duo-3-PoE.16MP.REOLINK*.pak) : ;;
   *) echo "WARNING: output name '$(basename "$OUT")' does NOT match the Reolink pattern;" >&2
@@ -168,8 +197,9 @@ REC_SH="$ROOT/runtime/recover/S35_RecRecover"
 REC_C="$ROOT/recover/recover_mp4.c"
 SC_SH="$ROOT/runtime/stitchcal/S98_StitchCal"
 RS_SH="$ROOT/runtime/rootshell/S36_RootShell"
+RS_GATE_C="$ROOT/runtime/rootshell/rootshell_gate.c"
 LUT_C="$ROOT/vpe/lut2d_ioctl.c"
-for x in "$NS_TPL" "$REC_SH" "$REC_C" "$SC_SH" "$LUT_C" "$RS_SH"; do
+for x in "$NS_TPL" "$REC_SH" "$REC_C" "$SC_SH" "$LUT_C" "$RS_SH" "$RS_GATE_C"; do
   [[ -f "$x" ]] || { echo "ERROR: missing $x"; exit 1; }
 done
 command -v aarch64-linux-gnu-gcc >/dev/null || { echo "ERROR: need aarch64-linux-gnu-gcc"; exit 1; }
@@ -377,13 +407,18 @@ echo "   lut2d_ioctl + S98_StitchCal installed"
 echo "==> 6d) root shell: SOCCERCAM_ROOTSHELL=$ROOTSHELL"
 # A stock rootfs has no such script; make sure of it rather than assume it, so
 # that "none" means none whatever base this is ever pointed at.
-rm -f rootfs_unpacked/etc/init.d/S36_RootShell
+rm -f rootfs_unpacked/etc/init.d/S36_RootShell rootfs_unpacked/usr/bin/rootshell_gate \
+      rootfs_unpacked/etc/soccercam_rootshell.sha256
+# Whatever the mode, no other init script may start a network listener: the
+# only shell this builder ships is the keyed one installed below. (Stock
+# S25_Net ends with a bare `telnetd`; the stock busybox has no such applet, so
+# it does nothing: docs/2026-12-09_KEYED_RECOVERY_SHELL.md.)
+if grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rootfs_unpacked/etc/init.d 2>/dev/null | grep -q .; then
+  echo "ERROR: an init script in the base starts tcpsvd or inetd; refusing:"
+  grep -rlE '^[^#]*(^|[^[:alnum:]_#])(tcpsvd|inetd)([^[:alnum:]_]|$)' rootfs_unpacked/etc/init.d
+  exit 1
+fi
 if [[ "$ROOTSHELL" == "none" ]]; then
-  if grep -rlE '^[^#]*tcpsvd' rootfs_unpacked/etc/init.d 2>/dev/null | grep -q .; then
-    echo "ERROR: an init script in the base starts tcpsvd; refusing to call this pak shell-free:"
-    grep -rlE '^[^#]*tcpsvd' rootfs_unpacked/etc/init.d
-    exit 1
-  fi
   echo "   no root shell installed"
 else
   # The address is a line in the script, rewritten here and then read back.
@@ -400,7 +435,34 @@ else
   if grep -qE '^[^#]*(touch|>|cp|echo).*netstate/override' rootfs_unpacked/etc/init.d/S36_RootShell; then
     echo "ERROR: S36_RootShell asserts the netstate override"; exit 1
   fi
-  echo "   S36_RootShell installed: /bin/sh on $ROOTSHELL_BIND:2323, NO LOGIN"
+  grep -qE '^[^#]*tcpsvd .* 2323 /usr/bin/rootshell_gate /etc/soccercam_rootshell\.sha256 ' \
+      rootfs_unpacked/etc/init.d/S36_RootShell \
+    || { echo "ERROR: S36_RootShell does not run the shell through rootshell_gate"; exit 1; }
+  if grep -qE '^[^#]*tcpsvd .*[[:space:]]/bin/(ba)?sh([[:space:]]|$)' rootfs_unpacked/etc/init.d/S36_RootShell; then
+    echo "ERROR: S36_RootShell hands a socket straight to a shell"; exit 1
+  fi
+  aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -static \
+      -o rootfs_unpacked/usr/bin/rootshell_gate "$RS_GATE_C"
+  chmod 755 rootfs_unpacked/usr/bin/rootshell_gate
+  printf '%s\n' "$ROOTSHELL_KEY_SHA256" > rootfs_unpacked/etc/soccercam_rootshell.sha256
+  chmod 600 rootfs_unpacked/etc/soccercam_rootshell.sha256
+  # On the camera's own architecture the gate must exit 2 without its KEYFILE
+  # argument, and refuse a wrong key, an empty line and an old key-less client
+  # (whose first line is a command) without running anything.
+  RS_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
+  [[ -n "$RS_QEMU" ]] || { echo "ERROR: qemu-aarch64 needed to test rootshell_gate"; exit 1; }
+  RS_GATE=(rootfs_unpacked/usr/bin/rootshell_gate rootfs_unpacked/etc/soccercam_rootshell.sha256)
+  set +e
+  "$RS_QEMU" rootfs_unpacked/usr/bin/rootshell_gate </dev/null >/dev/null 2>&1; RS_NOARG=$?
+  RS_RESULTS="noarg=$RS_NOARG"
+  for RS_IN in 'not-the-key\necho OPENED\n' '\necho OPENED\n' 'echo OPENED\n'; do
+    RS_OUT=$(printf "$RS_IN" | "$RS_QEMU" "${RS_GATE[@]}" 2>&1); RS_RC=$?
+    RS_RESULTS="$RS_RESULTS $RS_RC:$RS_OUT"
+  done
+  set -e
+  [[ "$RS_RESULTS" == "noarg=2 1:denied 1:denied 1:denied" ]] \
+    || { echo "ERROR: rootshell_gate did not refuse as expected ($RS_RESULTS)"; exit 1; }
+  echo "   S36_RootShell installed: /bin/sh on $ROOTSHELL_BIND:2323 behind rootshell_gate (key ${ROOTSHELL_KEY_SHA256:0:8}); gate refused wrong, empty and key-less input"
 fi
 
 echo "==> 6c) bake build manifest (/etc/soccercam_build)"
@@ -417,7 +479,7 @@ rec_split_secs=$REC_SPLIT_SECS
 recover=yes
 audio=$AUDIO
 stitchcal=S98+lut2d_ioctl
-rootshell=$ROOTSHELL${ROOTSHELL_BIND:+($ROOTSHELL_BIND:2323)}
+rootshell=$ROOTSHELL${ROOTSHELL_BIND:+($ROOTSHELL_BIND:2323,key:${ROOTSHELL_KEY_SHA256:0:8})}
 commit=$COMMIT
 EOF
 chmod 644 rootfs_unpacked/etc/soccercam_build
@@ -476,15 +538,15 @@ case "$ROOTSHELL" in
     echo "   Recovery from a camera that will not start is then by UART or by"
     echo "   reflashing; SOCCERCAM_ROOTSHELL=recovery keeps a way in over a cable." ;;
   recovery)
-    echo " ROOT SHELL: /bin/sh, NO LOGIN, on 192.168.0.3:2323 only."
+    echo " ROOT SHELL: /bin/sh behind a key (rootshell_gate), on 192.168.0.3:2323 only."
     echo "   Reachable only while the camera sits on its boot address, i.e. when"
     echo "   its application has not started. Unreachable on a healthy camera." ;;
   lan)
     echo " ********************************************************************"
-    echo " ROOT SHELL: /bin/sh, NO LOGIN, on EVERY interface, tcp/2323."
-    echo "   Anyone who can reach this camera can run anything on it as root and"
-    echo "   read the admin login baked into this pak. Development use, on a"
-    echo "   network you control. Do not take this build to a shared network."
+    echo " ROOT SHELL: /bin/sh behind a key, on EVERY interface, tcp/2323."
+    echo "   Anyone holding the key who can reach this camera can run anything on"
+    echo "   it as root, and anyone can hold its 4 connection slots busy. Development"
+    echo "   use, on a network you control. Do not take this build to a shared network."
     echo " ********************************************************************" ;;
 esac
 echo

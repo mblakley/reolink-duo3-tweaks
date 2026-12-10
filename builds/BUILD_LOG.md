@@ -14,7 +14,16 @@ or recover to.
 > the name differed — `soccercam_SIMPLE_fixes_4897.pak` rejected,
 > `IPC_…4897…_soccercam_v2.pak` accepted.)
 
-## 4934 — interrupted recording repair before the SD scan — CURRENT ON THE CAMERA
+## 4935 — a key in front of the tcp/2323 recovery shell — CURRENT ON THE CAMERA
+
+- Built 2026-12-09 Eastern using the standard SoccerCam builder at `fbee5cd289daf3494d15a16c8fdb243c8613e729` with the 4934 arguments (`SOCCERCAM_ROOTSHELL=recovery`) plus `SOCCERCAM_ROOTSHELL_KEY_SHA256` (digest only; the key is held by the operator). The package is `IPC_NT15NA416MP.4935_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK_soccercam.pak`.
+- SHA-256 `1f9317e54d2cd69fa51ba59705187f3354ea600842b288e723f396016a3b9ea9`. Stored and recomputed CRC `0x8cada7e7`.
+- Boot chain matches stock 4867 byte for byte; the `ai` and `app` sections match 4934 byte for byte. The root filesystem differs from 4934 in exactly four entries: `S36_RootShell` and the manifest changed, `usr/bin/rootshell_gate` (SHA-256 `4fd68c48…`) and `etc/soccercam_rootshell.sha256` added. The recovery binary, recorder and boot hooks are 4934's. The home recording, netstate, roiqp, fieldroi and bitrate gates passed, and the builder's qemu check of the gate refused a wrong key, an empty line and a key-less command.
+- Why: on 4934 the shell on 192.168.0.3:2323 had no login. Stock firmware has no network shell. See [the keyed recovery shell](../docs/2026-12-09_KEYED_RECOVERY_SHELL.md).
+- Test flash first: a `lan` variant from `751d84f` (SHA-256 `acdef3e0…`), flashed 2026-12-09 at 18:25 Eastern. On the camera, a silent client was cut off at 15 s. A key-less command, a wrong key, an empty line and a key with no newline were all refused, and none of their commands ran. The right key gave uid 0. That variant's gate differs from the release's only in how much of a refused client's input it discards.
+- Flashed the release 2026-12-09 at about 19:01 Eastern with `flash/flash_pak.py` (upgrade code 0; down at 8 s, back at 88 s). Read back after the reboot: manifest `rootshell=recovery(192.168.0.3:2323,key:30edd8a8)`, commit fbee5cd; recording off at home; stitch scalars 8 m, X0, Y0; SD card mounted; tcp/23 and tcp/2323 refused from the LAN.
+
+## 4934 — interrupted recording repair before the SD scan — superseded by 4935
 
 - Built 2026-12-07 Eastern using the standard SoccerCam builder at `b7435e28a2c86d9fa3bc43a45a1b9cc59a3efd6b`. The package is `IPC_NT15NA416MP.4934_2505072124.Reolink-Duo-3-PoE.16MP.REOLINK_soccercam.pak`.
 - SHA-256 `a782fe885efcabad39813b643c197d16a1e5dc73852396e7f54f1e5552c3a0a0`. Stored and recomputed CRC `0xadbbf1fb`.
